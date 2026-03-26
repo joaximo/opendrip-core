@@ -1,0 +1,43 @@
+# Exchange connections
+# API keys are stored here in plaintext — protect this file with proper permissions.
+# On your exchange, create API keys with ONLY these permissions:
+#   - Spot trading (buy)
+#   - Read balance
+#   - NO withdrawal, NO margin, NO futures
+exchanges:
+  my-binance:
+    exchange: binance          # Must match a ccxt exchange ID
+    api_key: "your-api-key"
+    api_secret: "your-api-secret"
+    sandbox: false             # Set to true for testnet
+
+  my-kraken:
+    exchange: kraken
+    api_key: "your-api-key"
+    api_secret: "your-api-secret"
+
+# Recurring buy schedules
+schedules:
+  weekly-btc:
+    exchange: my-binance       # References an exchange defined above
+    pair: BTC/USDT             # Trading pair (must exist on the exchange)
+    amount: 50                 # Amount in quote currency (e.g., 50 USDT)
+    frequency: weekly          # daily | weekly | biweekly | monthly
+    day_of_week: 0             # For weekly/biweekly. 0=Monday, 1=Tuesday, ..., 6=Sunday (default: 0)
+    time: "09:00"              # UTC time to execute (default: 09:00)
+    start_date: "2026-04-07"   # Optional. Only buy on/after this date (YYYY-MM-DD)
+
+  daily-eth:
+    exchange: my-binance
+    pair: ETH/USDT
+    amount: 25
+    frequency: daily
+    time: "09:00"
+
+  monthly-btc-kraken:
+    exchange: my-kraken
+    pair: BTC/EUR
+    amount: 100
+    frequency: monthly
+    day_of_month: 1            # For monthly (default: 1, range: 1-28)
+    time: "09:00"

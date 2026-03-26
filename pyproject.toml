@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "opendrip-core"
+version = "1.0.0"
+description = "Open-source recurring cryptocurrency purchase scheduler"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+requires-python = ">=3.14"
+authors = [
+    { name = "joaximo" },
+]
+
+dependencies = [
+    # Task queue
+    "celery[redis]>=5.6.0,<6.0",
+    "redis>=5.1.0,<6.5",
+
+    # Exchange connectivity
+    "ccxt>=4.5.0,<5.0",
+
+    # Configuration
+    "pydantic>=2.12.0,<3.0",
+    "pydantic-settings>=2.13.0,<3.0",
+    "pyyaml>=6.0.0,<7.0",
+
+    # Logging & monitoring
+    "structlog>=25.0.0,<26.0",
+    "sentry-sdk[celery]>=2.56.0,<3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.0.0,<10.0",
+    "pytest-mock>=3.14.0,<4.0",
+    "ruff>=0.15.0,<1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/opendrip"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "S", "B", "A", "C4", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
