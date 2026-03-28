@@ -28,11 +28,11 @@ def main():
             _start_beat()
 
         case "worker":
-            import subprocess
-            subprocess.run([
+            import os
+            os.execvp("celery", [
                 "celery", "-A", "opendrip.scheduling.app", "worker",
                 "--loglevel", settings.log_level.lower(),
-                "--concurrency", "4",
+                "--concurrency", str(settings.worker_concurrency),
             ])
 
         case _:
@@ -47,26 +47,26 @@ def main():
 
 
 def _start_beat():
-    """Load config, build beat schedule, start Celery Beat."""
-    from opendrip.config.yaml_config import load_config
+    """Start Celery Beat with the static dispatcher schedule."""
     from opendrip.scheduling.app import celery_app
-    from opendrip.scheduling.beat import build_beat_schedule
+    from opendrip.scheduling.beat import BEAT_SCHEDULE
 
     import structlog
     log = structlog.get_logger()
 
-    config = load_config()
-    log.info("config_loaded", exchanges=len(config.exchanges), schedules=len(config.schedules))
+    celery_app.conf.beat_schedule = BEAT_SCHEDULE
+    log.info("beat_started", schedule=list(BEAT_SCHEDULE.keys()))
 
-    beat_schedule = build_beat_schedule(config.schedules)
-    celery_app.conf.beat_schedule = beat_schedule
-    log.info("beat_schedule_built", tasks=list(beat_schedule.keys()))
+    settings = Settings()
+
+    if settings.health_check_enabled:
+        from opendrip.health import start_health_server
+        start_health_server(settings.health_check_port)
 
     # Start Celery Beat in-process so beat_schedule set above is used
-    settings = Settings()
     celery_app.Beat(
         loglevel=settings.log_level.lower(),
-        schedule="/tmp/celerybeat-schedule",
+        schedule="/data/celerybeat-schedule",
     ).run()
 
 

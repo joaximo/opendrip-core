@@ -10,4 +10,4 @@ RUN pip install --no-cache-dir .
 RUN useradd --create-home appuser && mkdir /data && chown appuser:appuser /data
 USER appuser
 
-CMD ["celery", "-A", "opendrip.scheduling.app", "worker", "--loglevel=info"]
+CMD ["python", "-m", "opendrip", "worker"]

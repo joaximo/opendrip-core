@@ -1,12 +1,14 @@
+import random
 from datetime import date
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 
 
 class ExchangeConfig(BaseModel):
     exchange: str                       # ccxt exchange ID (e.g., "binance")
     api_key: str
     api_secret: str
+    passphrase: str | None = None       # Required by some exchanges (e.g., KuCoin, Coinbase)
     sandbox: bool = False
 
 
@@ -14,18 +16,45 @@ class ScheduleConfig(BaseModel):
     exchange: str                       # References key in exchanges dict
     pair: str                           # e.g., "BTC/USDT"
     amount: float                       # Amount in quote currency
-    frequency: str                      # daily | weekly | biweekly | monthly
-    day_of_week: int = 0
-    day_of_month: int = 1
-    time: str = "09:00"
-    start_date: date | None = None      # Only buy on/after this date (YYYY-MM-DD)
+    every: int | None = None            # Interval count (>= 1)
+    unit: str | None = None             # hours | days | weeks | months
+    days_of_week: list[int] | None = None  # e.g., [0, 2, 4] for Mon/Wed/Fri
+    day_of_week: int = 0                # For unit=weeks: 0=Monday, 6=Sunday
+    day_of_month: int = 1               # For unit=months: 1-31
+    start_date: date | None = None      # Reference date for interval math (YYYY-MM-DD)
 
-    @field_validator("frequency")
+    @field_validator("amount")
     @classmethod
-    def validate_frequency(cls, v: str) -> str:
-        allowed = {"daily", "weekly", "biweekly", "monthly"}
-        if v not in allowed:
-            raise ValueError(f"frequency must be one of {allowed}")
+    def validate_amount(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("amount must be greater than 0")
+        return v
+
+    @field_validator("every")
+    @classmethod
+    def validate_every(cls, v: int | None) -> int | None:
+        if v is not None and v < 1:
+            raise ValueError("every must be >= 1")
+        return v
+
+    @field_validator("unit")
+    @classmethod
+    def validate_unit(cls, v: str | None) -> str | None:
+        if v is not None:
+            allowed = {"hours", "days", "weeks", "months"}
+            if v not in allowed:
+                raise ValueError(f"unit must be one of {allowed}")
+        return v
+
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_days_of_week(cls, v: list[int] | None) -> list[int] | None:
+        if v is not None:
+            if len(v) == 0:
+                raise ValueError("days_of_week must not be empty")
+            for day in v:
+                if not 0 <= day <= 6:
+                    raise ValueError("each day in days_of_week must be between 0 (Monday) and 6 (Sunday)")
         return v
 
     @field_validator("day_of_week")
@@ -35,28 +64,62 @@ class ScheduleConfig(BaseModel):
             raise ValueError("day_of_week must be between 0 (Monday) and 6 (Sunday)")
         return v
 
-    @field_validator("time")
-    @classmethod
-    def validate_time(cls, v: str) -> str:
-        parts = v.split(":")
-        if len(parts) != 2:
-            raise ValueError("time must be in HH:MM format")
-        try:
-            hour, minute = int(parts[0]), int(parts[1])
-        except ValueError:
-            raise ValueError("time must be in HH:MM format")
-        if not (0 <= hour <= 23 and 0 <= minute <= 59):
-            raise ValueError("time hour must be 0-23 and minute must be 0-59")
-        return v
-
     @field_validator("day_of_month")
     @classmethod
     def validate_day_of_month(cls, v: int) -> int:
-        if not 1 <= v <= 28:
-            raise ValueError("day_of_month must be between 1 and 28")
+        if not 1 <= v <= 31:
+            raise ValueError("day_of_month must be between 1 and 31 (months without that day are skipped)")
         return v
+
+    @model_validator(mode='after')
+    def validate_schedule_mode(self) -> 'ScheduleConfig':
+        """Enforce exactly one schedule mode: (every + unit) or days_of_week."""
+        has_interval = self.every is not None or self.unit is not None
+        has_days = self.days_of_week is not None
+
+        if has_interval and has_days:
+            raise ValueError("cannot set both (every + unit) and days_of_week — pick one mode")
+        if not has_interval and not has_days:
+            raise ValueError("must set either (every + unit) or days_of_week")
+        if has_interval:
+            if self.every is None or self.unit is None:
+                raise ValueError("every and unit must both be set together")
+        return self
+
+    @property
+    def is_sub_daily(self) -> bool:
+        return self.unit == "hours"
 
 
 class AppConfig(BaseModel):
+    buy_time: str | None = None         # Global buy time (HH:MM). Auto-assigned if omitted.
     exchanges: dict[str, ExchangeConfig]
     schedules: dict[str, ScheduleConfig]
+
+    @field_validator("buy_time")
+    @classmethod
+    def validate_buy_time(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        parts = v.split(":")
+        if len(parts) != 2:
+            raise ValueError("buy_time must be in HH:MM format")
+        try:
+            hour, minute = int(parts[0]), int(parts[1])
+        except ValueError:
+            raise ValueError("buy_time must be in HH:MM format")
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError("buy_time hour must be 0-23 and minute must be 0-59")
+        return v
+
+    @model_validator(mode='after')
+    def assign_buy_time(self) -> 'AppConfig':
+        """Assign a random buy_time if not explicitly provided.
+
+        Spreads users across the full 24-hour day to avoid thundering-herd
+        load on exchange APIs. In self-hosted mode this is set once in
+        config.yaml; in future SaaS mode it will be assigned at user creation.
+        """
+        if self.buy_time is None:
+            self.buy_time = f"{random.randint(0, 23):02d}:{random.randint(0, 59):02d}"
+        return self

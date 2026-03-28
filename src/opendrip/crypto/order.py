@@ -4,7 +4,12 @@ import structlog
 logger = structlog.get_logger()
 
 
-def place_market_buy(exchange: ccxt.Exchange, pair: str, fiat_amount: float) -> dict:
+def place_market_buy(
+    exchange: ccxt.Exchange,
+    pair: str,
+    fiat_amount: float,
+    max_slippage_percent: float = 2.0,
+) -> dict:
     """
     Place a market buy order for a given fiat amount.
 
@@ -30,7 +35,7 @@ def place_market_buy(exchange: ccxt.Exchange, pair: str, fiat_amount: float) -> 
     # Strategy 2: Manual conversion via current price
     logger.info("placing_manual_conversion_order", exchange=exchange.id, pair=pair, cost=fiat_amount)
     ticker = exchange.fetch_ticker(pair)
-    current_price = ticker["last"]
+    current_price = ticker.get("ask") or ticker.get("last")
 
     if current_price is None or current_price <= 0:
         raise ValueError(f"Could not fetch valid price for {pair} on {exchange.id}")
@@ -38,4 +43,27 @@ def place_market_buy(exchange: ccxt.Exchange, pair: str, fiat_amount: float) -> 
     base_amount = fiat_amount / current_price
     base_amount = float(exchange.amount_to_precision(pair, base_amount))
 
-    return exchange.create_market_buy_order(pair, base_amount)
+    if base_amount <= 0:
+        raise ValueError(
+            f"Amount {fiat_amount} too small for {pair} on {exchange.id} "
+            f"— rounds to 0 after applying exchange precision rules"
+        )
+
+    order = exchange.create_market_buy_order(pair, base_amount)
+
+    # Post-fill slippage check
+    fill_price = order.get("average")
+    if fill_price and current_price > 0:
+        slippage_pct = round(abs(fill_price - current_price) / current_price * 100, 4)
+        order["slippage_pct"] = slippage_pct
+        if slippage_pct > max_slippage_percent:
+            logger.warning(
+                "slippage_exceeded",
+                pair=pair,
+                expected_price=current_price,
+                actual_price=fill_price,
+                slippage_pct=slippage_pct,
+                max_slippage_pct=max_slippage_percent,
+            )
+
+    return order
