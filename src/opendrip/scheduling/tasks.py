@@ -193,11 +193,11 @@ def dispatch_schedules() -> dict:
     max_retries=3,
     default_retry_delay=60,         # Wait 60s before first retry
     retry_backoff=True,             # Exponential backoff: 60s, 120s, 240s
-    retry_backoff_max=600,          # Cap at 10 minutes
+    retry_backoff_max=300,          # Cap at 5 minutes
     retry_jitter=True,              # Randomness to prevent thundering herd
     acks_late=True,
-    time_limit=600,                 # Hard kill after 10 minutes
-    soft_time_limit=540,            # Raise SoftTimeLimitExceeded after 9 minutes
+    time_limit=120,                 # Hard kill after 2 minutes
+    soft_time_limit=90,             # Raise SoftTimeLimitExceeded after 90 seconds
 )
 def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str) -> dict:
     """
@@ -377,19 +377,25 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         return {"status": "failed", "reason": str(exc)}
 
     except SoftTimeLimitExceeded:
-        log.error("task_soft_timeout", limit_seconds=540)
+        log.error("task_soft_timeout", limit_seconds=90)
         if order_submitted:
             # Order may have reached the exchange — keep claim to prevent a duplicate
             # buy if Beat somehow re-fires this slot. Claim TTL (1h) acts as the guard.
             # Missing this slot is preferable to buying twice.
             _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
-                              status="failed", error="Task timed out after 540s (order may have been submitted)")
+                              status="failed", error="Task timed out after 90s (order may have been submitted)")
+            return {"status": "failed", "reason": "task timed out after order submission"}
         else:
-            # Order was never sent — safe to release so a retry can attempt it.
+            # Order was never sent — release claim and retry. The exchange/Redis was
+            # slow during setup; the buy itself was never attempted.
             r.delete(claim_key)
+            if self.request.retries < self.max_retries:
+                _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
+                                  status="retrying", error="Task timed out after 90s (before order submission)")
+                raise self.retry(exc=SoftTimeLimitExceeded(), countdown=60)
             _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
-                              status="failed", error="Task timed out after 540s (before order submission)")
-        return {"status": "failed", "reason": "task timed out"}
+                              status="failed", error="Task timed out after 90s (max retries reached)")
+            return {"status": "failed", "reason": "task timed out (max retries reached)"}
 
     except Exception as exc:
         log.exception("unexpected_error", error=str(exc))
