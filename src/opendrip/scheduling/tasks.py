@@ -52,7 +52,42 @@ CIRCUIT_THRESHOLD = 5    # cumulative transient failures before opening
 CIRCUIT_TIMEOUT = 300    # seconds before half-open probe attempt (5 minutes)
 
 
-IDEMPOTENCY_TTL = 86400  # 24 hours (default for daily and longer)
+SLOT_CLAIM_TTL = 3600   # 1 hour — long enough for all retries (max backoff ~10 min × 3)
+
+
+def _slot_keys(user_id: str, schedule_name: str, scheduled_at: str, is_sub_daily: bool) -> tuple[str, str]:
+    """Return (claim_key, done_key) for this execution slot.
+
+    claim_key — held for the duration of a single attempt; released on failure so
+                retries can re-acquire. Prevents two workers from executing the
+                same slot concurrently.
+    done_key  — written only after a successful order; TTL = slot interval length.
+                Prevents duplicate buys across retries, Beat restarts, and redeliveries.
+
+    Keys are NOT scoped to a task ID, so retries with new Celery task IDs pass through
+    correctly (they re-acquire claim_key on each attempt; done_key blocks only after success).
+    """
+    dt = datetime.fromisoformat(scheduled_at)
+    slot = dt.strftime("%Y-%m-%dT%H") if is_sub_daily else dt.strftime("%Y-%m-%d")
+    base = f"slot:{user_id}:{schedule_name}:{slot}"
+    return f"{base}:claim", f"{base}:done"
+
+
+def _slot_done_ttl(schedule) -> int:
+    """Return the TTL for done_key — just long enough to cover the slot interval."""
+    if schedule.days_of_week is not None:
+        return 86400  # fires at most once per day
+    match schedule.unit:
+        case "hours":
+            return schedule.every * 3600
+        case "days":
+            return schedule.every * 86400
+        case "weeks":
+            return schedule.every * 7 * 86400
+        case "months":
+            return schedule.every * 31 * 86400
+        case _:
+            return 86400
 
 
 def _get_config():
@@ -77,11 +112,6 @@ def _get_redis() -> redis.Redis:
     if _redis is None:
         _redis = redis.Redis.from_url(Settings().redis_url, decode_responses=True)
     return _redis
-
-
-def _release_task_keys(r: redis.Redis, idem_key: str) -> None:
-    """Delete idempotency key on failure so the next occurrence gets a fresh attempt."""
-    r.delete(idem_key)
 
 
 def _circuit_is_open(exchange_name: str) -> bool:
@@ -119,22 +149,6 @@ def _cb_record_success(exchange_name: str) -> None:
 def _frequency_type(schedule) -> str:
     """Return a bounded frequency label for Prometheus metrics."""
     return schedule.unit if schedule.unit else "days_of_week"
-
-
-def _idempotency_key(user_id: str, schedule_name: str, buy_time: str,
-                     is_sub_daily: bool, scheduled_at: str) -> str:
-    """Generate a unique key for this schedule's execution slot.
-
-    Uses the dispatcher's scheduled_at timestamp (not wall clock) so the key
-    is stable even if the task runs seconds or minutes after dispatch due to
-    queue delay. Sub-daily intervals use finer granularity.
-    """
-    dt = datetime.fromisoformat(scheduled_at)
-    if is_sub_daily:
-        slot = dt.strftime("%Y-%m-%dT%H")
-    else:
-        slot = dt.strftime("%Y-%m-%d")
-    return f"idem:{user_id}:{schedule_name}:{slot}:{buy_time}"
 
 
 @celery_app.task
@@ -230,31 +244,35 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             log.info("start_date_not_reached", start_date=schedule.start_date.isoformat())
             return {"status": "skipped", "reason": f"start_date {schedule.start_date} not yet reached"}
 
-    # Idempotency check — prevent duplicate buys on retry or overlapping dispatch
-    idem_key = _idempotency_key(user_id, schedule_name, config.buy_time, schedule.is_sub_daily, scheduled_at)
     r = _get_redis()
-    if schedule.is_sub_daily:
-        idem_ttl = min(schedule.every * 3600, IDEMPOTENCY_TTL)
-    else:
-        idem_ttl = IDEMPOTENCY_TTL
-    if not r.set(idem_key, self.request.id, nx=True, ex=idem_ttl):
-        existing_task = r.get(idem_key)
-        # Allow retries of the same task to pass through
-        if existing_task != self.request.id:
-            log.info("idempotency_skip", key=idem_key, existing_task=existing_task)
-            return {"status": "skipped", "reason": f"already executed for this time slot (key={idem_key})"}
+    claim_key, done_key = _slot_keys(user_id, schedule_name, scheduled_at, schedule.is_sub_daily)
+    done_ttl = _slot_done_ttl(schedule)
+
+    # done_key: set only after a successful order — permanent dedup guard for this slot.
+    # Stable across retries because it carries no task ID, just "buy happened".
+    if r.exists(done_key):
+        log.info("slot_done_skip", key=done_key)
+        return {"status": "skipped", "reason": "buy already completed for this slot"}
+
+    # claim_key: short-lived lock — one worker at a time, released on every failure
+    # so retries can re-acquire. Prevents concurrent duplicate execution.
+    if not r.set(claim_key, "1", nx=True, ex=SLOT_CLAIM_TTL):
+        log.info("slot_claimed_skip", key=claim_key)
+        return {"status": "skipped", "reason": "slot already claimed by another worker"}
 
     # Circuit breaker — fast-fail if this exchange is known to be down.
-    # The idempotency key is intentionally kept so that this time slot is
-    # permanently marked as skipped. This prevents a duplicate buy if Beat
-    # restarts and re-fires for the same minute. Missing a buy is preferable
-    # to buying twice.
+    # Release claim so the slot isn't permanently locked; the buy is simply missed.
     if _circuit_is_open(exchange_conf.exchange):
+        r.delete(claim_key)
         log.warning("circuit_open_skip", exchange=exchange_conf.exchange)
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
                           status="skipped", error="circuit open — exchange unavailable")
         BUY_TOTAL.labels(exchange=exchange_conf.exchange, frequency_type=_frequency_type(schedule), status="skipped").inc()
         return {"status": "skipped", "reason": f"circuit open for {exchange_conf.exchange}"}
+
+    # Track whether we have entered the critical section (order submitted to exchange).
+    # Used by the SoftTimeLimitExceeded handler to decide whether to release the claim.
+    order_submitted = False
 
     try:
         # Connect to exchange
@@ -272,7 +290,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             error_msg = f"Trading pair '{schedule.pair}' not available on {exchange.id}"
             log.error("pair_not_found", pair=schedule.pair, exchange=exchange.id)
             _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg)
-            _release_task_keys(r, idem_key)
+            r.delete(claim_key)
             return {"status": "failed", "reason": error_msg}
 
         min_cost = symbol_info.get("limits", {}).get("cost", {}).get("min")
@@ -280,10 +298,11 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             error_msg = f"Amount {schedule.amount} below {exchange.id} minimum {min_cost} for {schedule.pair}"
             log.warning("below_min_order", amount=schedule.amount, min_cost=min_cost, pair=schedule.pair)
             _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg)
-            _release_task_keys(r, idem_key)
+            r.delete(claim_key)
             return {"status": "failed", "reason": error_msg}
 
-        # Place order
+        # Place order — from this point the order may reach the exchange.
+        order_submitted = True
         with BUY_DURATION_SECONDS.labels(exchange=exchange_conf.exchange).time():
             order = place_market_buy(
                 exchange, schedule.pair, schedule.amount,
@@ -292,15 +311,20 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
         _cb_record_success(exchange_conf.exchange)
 
-        # Record success
+        # Mark slot as done (dedup guard) and release the claim.
+        r.set(done_key, "1", ex=done_ttl)
+        r.delete(claim_key)
+
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="success", order=order)
         BUY_TOTAL.labels(exchange=exchange_conf.exchange, frequency_type=_frequency_type(schedule), status="success").inc()
 
         return {"status": "success", "order_id": order.get("id")}
 
     except ccxt.RateLimitExceeded as exc:
-        # Exchange is actively throttling — back off aggressively (300s, 600s, 600s)
+        # Exchange is actively throttling — back off aggressively (300s, 600s, 600s).
+        # Release claim so the retry attempt can re-acquire and proceed.
         _cb_record_failure(exchange_conf.exchange)
+        r.delete(claim_key)
         if self.request.retries < self.max_retries:
             countdown = min(300 * (2 ** self.request.retries), 600)
             log.warning("rate_limit_retrying", error=str(exc), attempt=self.request.retries, countdown=countdown)
@@ -312,12 +336,13 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 user_id, schedule_name, exchange_conf.exchange, schedule,
                 status="failed", error=f"Max retries exceeded (rate limited): {exc}",
             )
-            _release_task_keys(r, idem_key)
             return {"status": "failed", "reason": f"max retries exceeded (rate limited): {exc}"}
 
     except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as exc:
-        # Transient network/availability errors — shorter backoff (60s, 120s, 240s)
+        # Transient network/availability errors — shorter backoff (60s, 120s, 240s).
+        # Release claim so the retry attempt can re-acquire and proceed.
         _cb_record_failure(exchange_conf.exchange)
+        r.delete(claim_key)
         if self.request.retries < self.max_retries:
             log.warning("transient_error_retrying", error=str(exc), attempt=self.request.retries)
             _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="retrying", error=str(exc))
@@ -328,13 +353,12 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 user_id, schedule_name, exchange_conf.exchange, schedule,
                 status="failed", error=f"Max retries exceeded: {exc}",
             )
-            _release_task_keys(r, idem_key)
             return {"status": "failed", "reason": f"max retries exceeded: {exc}"}
 
     except ccxt.InsufficientFunds as exc:
         log.error("insufficient_funds", error=str(exc))
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=str(exc))
-        _release_task_keys(r, idem_key)
+        r.delete(claim_key)
         return {"status": "failed", "reason": str(exc)}
 
     except ccxt.AuthenticationError:
@@ -343,33 +367,36 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         log.error("authentication_failed", exchange=exchange_conf.exchange)
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
                           status="failed", error="Authentication failed — check API keys")
-        _release_task_keys(r, idem_key)
+        r.delete(claim_key)
         return {"status": "failed", "reason": "authentication error — check API keys"}
 
     except (ccxt.ExchangeError, ccxt.BaseError) as exc:
         log.error("exchange_error", error=str(exc))
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=str(exc))
-        _release_task_keys(r, idem_key)
+        r.delete(claim_key)
         return {"status": "failed", "reason": str(exc)}
 
     except SoftTimeLimitExceeded:
         log.error("task_soft_timeout", limit_seconds=540)
-        # Intentionally keep the idempotency key — the order may have been submitted
-        # before the timeout, so releasing the key risks a duplicate buy. Missing
-        # this slot is preferable to buying twice.
-        _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
-                          status="failed", error="Task timed out after 540s")
+        if order_submitted:
+            # Order may have reached the exchange — keep claim to prevent a duplicate
+            # buy if Beat somehow re-fires this slot. Claim TTL (1h) acts as the guard.
+            # Missing this slot is preferable to buying twice.
+            _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
+                              status="failed", error="Task timed out after 540s (order may have been submitted)")
+        else:
+            # Order was never sent — safe to release so a retry can attempt it.
+            r.delete(claim_key)
+            _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
+                              status="failed", error="Task timed out after 540s (before order submission)")
         return {"status": "failed", "reason": "task timed out"}
 
     except Exception as exc:
         log.exception("unexpected_error", error=str(exc))
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=f"Unexpected: {exc}")
+        r.delete(claim_key)
         if self.request.retries < self.max_retries:
-            try:
-                raise self.retry(exc=exc)
-            except self.MaxRetriesExceededError:
-                pass
-        _release_task_keys(r, idem_key)
+            raise self.retry(exc=exc)
         return {"status": "failed", "reason": str(exc)}
 
 
