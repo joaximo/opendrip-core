@@ -1,10 +1,15 @@
 import random
 from datetime import date
 
-from pydantic import BaseModel, field_validator, model_validator
+import structlog
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+
+_log = structlog.get_logger()
 
 
 class ExchangeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     exchange: str                       # ccxt exchange ID (e.g., "binance")
     api_key: str
     api_secret: str
@@ -13,6 +18,7 @@ class ExchangeConfig(BaseModel):
 
 
 class ScheduleConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     exchange: str                       # References key in exchanges dict
     pair: str                           # e.g., "BTC/USDT"
     amount: float                       # Amount in quote currency
@@ -92,6 +98,8 @@ class ScheduleConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     buy_time: str | None = None         # Global buy time (HH:MM). Auto-assigned if omitted.
     exchanges: dict[str, ExchangeConfig]
     schedules: dict[str, ScheduleConfig]
@@ -122,4 +130,9 @@ class AppConfig(BaseModel):
         """
         if self.buy_time is None:
             self.buy_time = f"{random.randint(0, 23):02d}:{random.randint(0, 59):02d}"
+            _log.warning(
+                "buy_time_auto_assigned",
+                buy_time=self.buy_time,
+                hint="Set buy_time explicitly in config.yaml to prevent it changing on reload",
+            )
         return self

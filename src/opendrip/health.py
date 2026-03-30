@@ -1,6 +1,6 @@
 import json
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import redis
 import structlog
@@ -9,34 +9,51 @@ from opendrip.config.settings import Settings
 
 logger = structlog.get_logger()
 
-_health_redis: redis.Redis | None = None
+_redis_clients: dict[str, redis.Redis] = {}
+_redis_lock = threading.Lock()
 
 
-def _get_health_redis() -> redis.Redis:
-    global _health_redis
-    if _health_redis is None:
-        _health_redis = redis.Redis.from_url(Settings().redis_url)
-    return _health_redis
+def _get_redis(url: str) -> redis.Redis:
+    if url not in _redis_clients:
+        with _redis_lock:
+            if url not in _redis_clients:  # double-checked locking
+                _redis_clients[url] = redis.Redis.from_url(url)
+    return _redis_clients[url]
 
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path != "/healthz":
+        if self.path == "/healthz":
+            self._handle_healthz()
+        elif self.path == "/metrics":
+            self._handle_metrics()
+        else:
             self.send_response(404)
             self.end_headers()
-            return
 
+    def _handle_healthz(self):
+        settings = Settings()
         checks = {}
         healthy = True
 
+        # Check application Redis (state store)
         try:
-            _get_health_redis().ping()
+            _get_redis(settings.redis_url).ping()
             checks["redis"] = "ok"
         except Exception as e:
-            global _health_redis
-            _health_redis = None
+            _redis_clients.pop(settings.redis_url, None)
             checks["redis"] = str(e)
             healthy = False
+
+        # Check broker Redis (only if it's a different instance)
+        if settings.redis_broker_url != settings.redis_url:
+            try:
+                _get_redis(settings.redis_broker_url).ping()
+                checks["redis_broker"] = "ok"
+            except Exception as e:
+                _redis_clients.pop(settings.redis_broker_url, None)
+                checks["redis_broker"] = str(e)
+                healthy = False
 
         status = 200 if healthy else 503
         body = json.dumps({"status": "healthy" if healthy else "unhealthy", "checks": checks})
@@ -45,12 +62,21 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body.encode())
 
+    def _handle_metrics(self):
+        from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+
+        data = generate_latest()
+        self.send_response(200)
+        self.send_header("Content-Type", CONTENT_TYPE_LATEST)
+        self.end_headers()
+        self.wfile.write(data)
+
     def log_message(self, format, *args):
         pass  # Suppress default stderr logging
 
 
-def start_health_server(port: int = 8080) -> HTTPServer:
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+def start_health_server(port: int = 8080) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     logger.info("health_server_started", port=port)

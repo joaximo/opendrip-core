@@ -29,6 +29,7 @@ dependencies = [
     # Logging & monitoring
     "structlog>=25.0.0,<26.0",
     "sentry-sdk[celery]>=2.56.0,<3.0",
+    "prometheus_client>=0.22.0,<1.0",
 ]
 
 [project.optional-dependencies]
@@ -36,6 +37,7 @@ dev = [
     "pytest>=9.0.0,<10.0",
     "pytest-mock>=3.14.0,<4.0",
     "ruff>=0.15.0,<1.0",
+    "testcontainers[redis]>=4.0.0,<5.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -50,3 +52,6 @@ select = ["E", "F", "W", "I", "N", "UP", "S", "B", "A", "C4", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: requires Docker and real Redis",
+]

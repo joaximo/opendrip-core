@@ -29,11 +29,19 @@ def main():
 
         case "worker":
             import os
-            os.execvp("celery", [
+            queues = _derive_queues(settings)
+            # Accept --queues override from CLI
+            if "--queues" in sys.argv:
+                idx = sys.argv.index("--queues")
+                if idx + 1 < len(sys.argv):
+                    queues = sys.argv[idx + 1]
+            cmd = [
                 "celery", "-A", "opendrip.scheduling.app", "worker",
                 "--loglevel", settings.log_level.lower(),
                 "--concurrency", str(settings.worker_concurrency),
-            ])
+                "-Q", queues,
+            ]
+            os.execvp("celery", cmd)
 
         case _:
             print("OpenDrip Core — Recurring crypto purchase scheduler")
@@ -44,6 +52,15 @@ def main():
             print()
             print("Or use Docker Compose:")
             print("  docker compose up -d")
+
+
+def _derive_queues(settings: Settings) -> str:
+    """Build comma-separated queue list from config: dispatcher + buys.<exchange>."""
+    from opendrip.config.yaml_config import load_config
+    config = load_config(settings.config_path)
+    exchange_names = sorted({ec.exchange for ec in config.exchanges.values()})
+    buy_queues = [f"buys.{name}" for name in exchange_names]
+    return ",".join(["dispatcher"] + buy_queues)
 
 
 def _start_beat():

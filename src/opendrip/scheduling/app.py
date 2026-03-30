@@ -23,8 +23,8 @@ def on_worker_ready(**kwargs):
 
 celery_app = Celery(
     "opendrip",
-    broker=settings.redis_url,
-    backend=settings.redis_url,
+    broker=settings.redis_broker_url,
+    backend=settings.redis_broker_url,
     include=["opendrip.scheduling.tasks"],
 )
 
@@ -50,4 +50,9 @@ celery_app.conf.update(
     # Result expiration — results are never polled by application code; keep only
     # long enough for ad-hoc debugging via Celery inspect tools.
     result_expires=300,                 # Expire task results after 5 minutes
+
+    # Route dispatcher to its own queue so buy tasks can't starve it
+    task_routes={
+        "opendrip.scheduling.tasks.dispatch_schedules": {"queue": "dispatcher"},
+    },
 )

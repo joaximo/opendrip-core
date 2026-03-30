@@ -12,23 +12,33 @@ from opendrip.config.settings import Settings
 from opendrip.crypto.exchange import create_exchange
 from opendrip.crypto.order import place_market_buy
 from opendrip.history.writer import append_execution
+from opendrip.metrics import (
+    BUY_TOTAL, BUY_DURATION_SECONDS, DISPATCH_TOTAL,
+    DISPATCH_SCHEDULES_FIRED, CIRCUIT_BREAKER_STATE,
+)
 from opendrip.scheduling.app import celery_app
 
 logger = structlog.get_logger()
+
+import threading
 
 # Config is loaded once per worker process and reloaded when file changes.
 # Lock guards the reload check against concurrent access (future thread-based workers).
 _config = None
 _config_mtime = None
-_config_lock = None
+_config_lock = threading.RLock()
 _redis = None
 
-# In-process circuit breaker — per exchange, per worker process.
-# Each Celery worker maintains its own failure counter independently.
-# After CIRCUIT_THRESHOLD consecutive transient failures the circuit opens
+# Distributed circuit breaker — state is stored in Redis so all worker processes
+# share a consistent view of exchange health.
+# After CIRCUIT_THRESHOLD cumulative transient failures the circuit opens
 # and all tasks for that exchange fast-fail (status=skipped) until
 # CIRCUIT_TIMEOUT seconds have elapsed, at which point one probe is allowed
 # through. On a successful order the circuit resets immediately.
+#
+# Redis keys:
+#   cb:failures:{exchange}  — INCR counter with TTL, auto-expires after CIRCUIT_TIMEOUT
+#   cb:opened:{exchange}    — timestamp (str) when circuit opened, TTL = CIRCUIT_TIMEOUT
 #
 # Transient failures that count: NetworkError, ExchangeNotAvailable, RateLimitExceeded.
 # User-side failures that do NOT count: InsufficientFunds, AuthenticationError,
@@ -38,19 +48,9 @@ _redis = None
 # missed and recorded as skipped in history. DCA is a long-term strategy where
 # missing one buy during an outage is acceptable and preferable to flooding the
 # retry queue with hundreds of stalled tasks.
-_cb_failures: dict[str, int] = {}
-_cb_opened_at: dict[str, float] = {}
-
-CIRCUIT_THRESHOLD = 5    # consecutive transient failures before opening
+CIRCUIT_THRESHOLD = 5    # cumulative transient failures before opening
 CIRCUIT_TIMEOUT = 300    # seconds before half-open probe attempt (5 minutes)
 
-
-def _get_config_lock():
-    import threading
-    global _config_lock
-    if _config_lock is None:
-        _config_lock = threading.RLock()
-    return _config_lock
 
 IDEMPOTENCY_TTL = 86400  # 24 hours (default for daily and longer)
 
@@ -64,7 +64,7 @@ def _get_config():
     except FileNotFoundError:
         current_mtime = None
 
-    with _get_config_lock():
+    with _config_lock:
         if _config is None or current_mtime != _config_mtime:
             _config = load_config(str(config_path))
             _config_mtime = current_mtime
@@ -87,32 +87,38 @@ def _release_task_keys(r: redis.Redis, idem_key: str) -> None:
 def _circuit_is_open(exchange_name: str) -> bool:
     """Return True if the circuit is open (fast-fail) for this exchange.
 
-    After CIRCUIT_TIMEOUT seconds the circuit transitions to half-open,
-    deleting the open timestamp so the next task acts as a probe. If the
-    probe succeeds, _cb_record_success() closes the circuit fully.
+    After CIRCUIT_TIMEOUT seconds the Redis key expires and the circuit
+    transitions to half-open — the next task acts as a probe. If the
+    probe succeeds, _cb_record_success() clears all state.
     """
-    opened_at = _cb_opened_at.get(exchange_name)
-    if opened_at is None:
-        return False
-    if time.monotonic() - opened_at > CIRCUIT_TIMEOUT:
-        del _cb_opened_at[exchange_name]
-        return False
-    return True
+    r = _get_redis()
+    return r.exists(f"cb:opened:{exchange_name}") == 1
 
 
 def _cb_record_failure(exchange_name: str) -> None:
     """Record a transient failure; open the circuit if the threshold is reached."""
-    count = _cb_failures.get(exchange_name, 0) + 1
-    _cb_failures[exchange_name] = count
+    r = _get_redis()
+    failures_key = f"cb:failures:{exchange_name}"
+    pipe = r.pipeline()
+    pipe.incr(failures_key)
+    pipe.expire(failures_key, CIRCUIT_TIMEOUT * 2)
+    count, _ = pipe.execute()
     if count >= CIRCUIT_THRESHOLD:
-        _cb_opened_at[exchange_name] = time.monotonic()
+        r.set(f"cb:opened:{exchange_name}", str(time.time()), ex=CIRCUIT_TIMEOUT)
+        CIRCUIT_BREAKER_STATE.labels(exchange=exchange_name).set(1)
         logger.warning("circuit_opened", exchange=exchange_name, failures=count)
 
 
 def _cb_record_success(exchange_name: str) -> None:
     """Reset the circuit breaker after a successful order."""
-    _cb_failures.pop(exchange_name, None)
-    _cb_opened_at.pop(exchange_name, None)
+    r = _get_redis()
+    r.delete(f"cb:failures:{exchange_name}", f"cb:opened:{exchange_name}")
+    CIRCUIT_BREAKER_STATE.labels(exchange=exchange_name).set(0)
+
+
+def _frequency_type(schedule) -> str:
+    """Return a bounded frequency label for Prometheus metrics."""
+    return schedule.unit if schedule.unit else "days_of_week"
 
 
 def _idempotency_key(user_id: str, schedule_name: str, buy_time: str,
@@ -145,11 +151,24 @@ def dispatch_schedules() -> dict:
     user_id = Settings().user_id
     dispatched = []
 
+    DISPATCH_TOTAL.inc()
     scheduled_at = now.isoformat()
     for name, schedule in config.schedules.items():
         if should_fire(schedule, now, config.buy_time):
-            execute_buy.delay(user_id, name, scheduled_at)
+            exchange_conf = config.exchanges.get(schedule.exchange)
+            if exchange_conf is None:
+                logger.error("dispatcher_exchange_not_found", schedule=name, exchange=schedule.exchange)
+                continue
+            exchange_name = exchange_conf.exchange
+            execute_buy.apply_async(
+                args=[user_id, name, scheduled_at],
+                queue=f"buys.{exchange_name}",
+            )
             dispatched.append(name)
+            DISPATCH_SCHEDULES_FIRED.labels(
+                exchange=exchange_name,
+                frequency_type=schedule.unit if schedule.unit else "days_of_week",
+            ).inc()
 
     logger.info("dispatcher_tick", dispatched=dispatched, count=len(dispatched))
     return {"dispatched": dispatched}
@@ -226,14 +245,15 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             return {"status": "skipped", "reason": f"already executed for this time slot (key={idem_key})"}
 
     # Circuit breaker — fast-fail if this exchange is known to be down.
-    # The idempotency key is released so the next scheduled occurrence gets
-    # a fresh attempt once the circuit recovers. The missed buy is recorded
-    # in history as skipped.
+    # The idempotency key is intentionally kept so that this time slot is
+    # permanently marked as skipped. This prevents a duplicate buy if Beat
+    # restarts and re-fires for the same minute. Missing a buy is preferable
+    # to buying twice.
     if _circuit_is_open(exchange_conf.exchange):
         log.warning("circuit_open_skip", exchange=exchange_conf.exchange)
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
                           status="skipped", error="circuit open — exchange unavailable")
-        _release_task_keys(r, idem_key)
+        BUY_TOTAL.labels(exchange=exchange_conf.exchange, frequency_type=_frequency_type(schedule), status="skipped").inc()
         return {"status": "skipped", "reason": f"circuit open for {exchange_conf.exchange}"}
 
     try:
@@ -264,15 +284,17 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             return {"status": "failed", "reason": error_msg}
 
         # Place order
-        order = place_market_buy(
-            exchange, schedule.pair, schedule.amount,
-            max_slippage_percent=Settings().max_slippage_percent,
-        )
+        with BUY_DURATION_SECONDS.labels(exchange=exchange_conf.exchange).time():
+            order = place_market_buy(
+                exchange, schedule.pair, schedule.amount,
+                max_slippage_percent=Settings().max_slippage_percent,
+            )
         log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
         _cb_record_success(exchange_conf.exchange)
 
         # Record success
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="success", order=order)
+        BUY_TOTAL.labels(exchange=exchange_conf.exchange, frequency_type=_frequency_type(schedule), status="success").inc()
 
         return {"status": "success", "order_id": order.get("id")}
 
@@ -315,9 +337,12 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         _release_task_keys(r, idem_key)
         return {"status": "failed", "reason": str(exc)}
 
-    except ccxt.AuthenticationError as exc:
-        log.error("authentication_failed", error=str(exc))
-        _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=f"Auth failed: {exc}")
+    except ccxt.AuthenticationError:
+        # Do not log str(exc) — some exchanges echo request headers in auth errors,
+        # which may contain the API key.
+        log.error("authentication_failed", exchange=exchange_conf.exchange)
+        _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
+                          status="failed", error="Authentication failed — check API keys")
         _release_task_keys(r, idem_key)
         return {"status": "failed", "reason": "authentication error — check API keys"}
 
@@ -329,9 +354,11 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
 
     except SoftTimeLimitExceeded:
         log.error("task_soft_timeout", limit_seconds=540)
+        # Intentionally keep the idempotency key — the order may have been submitted
+        # before the timeout, so releasing the key risks a duplicate buy. Missing
+        # this slot is preferable to buying twice.
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
                           status="failed", error="Task timed out after 540s")
-        _release_task_keys(r, idem_key)
         return {"status": "failed", "reason": "task timed out"}
 
     except Exception as exc:

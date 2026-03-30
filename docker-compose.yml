@@ -8,6 +8,17 @@ services:
       timeout: 5s
       retries: 5
 
+  # Uncomment to use a separate Redis instance for the Celery broker.
+  # Set REDIS_BROKER_URL=redis://redis-broker:6379/0 in .env
+  # redis-broker:
+  #   image: redis:7-alpine
+  #   restart: unless-stopped
+  #   healthcheck:
+  #     test: ["CMD", "redis-cli", "ping"]
+  #     interval: 5s
+  #     timeout: 5s
+  #     retries: 5
+
   worker:
     build: .
     command: python -m opendrip worker

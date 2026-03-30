@@ -1,42 +1,47 @@
-import time
+import json
 
 import ccxt
+import redis as redis_lib
 import structlog
+
+from opendrip.config.settings import Settings
 
 logger = structlog.get_logger()
 
 SUPPORTED_EXCHANGES: list[str] = ccxt.exchanges
 MARKETS_RELOAD_INTERVAL = 86400  # 24 hours
 
-# Exchange-level market data cache — keyed by "{exchange_name}:{live|sandbox}".
-# Market data (trading pairs, precision, limits) is public and identical for all
-# users of the same exchange. At most ~220 entries (110 exchange types × 2 modes).
-# No per-user instance caching — credentials are used only for the duration of
-# a single task and never stored beyond it.
-_market_cache: dict[str, tuple[dict, float]] = {}
+# Market data is stored in Redis so all worker processes share a single cache.
+# Key: "markets:{exchange_name}:{live|sandbox}"  TTL: MARKETS_RELOAD_INTERVAL
+_redis_client: redis_lib.Redis | None = None
+
+
+def _get_redis() -> redis_lib.Redis:
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = redis_lib.Redis.from_url(Settings().redis_url, decode_responses=True)
+    return _redis_client
 
 
 def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
     """Return cached market data for this exchange, refreshing every 24h.
 
-    Uses a credential-free instance for the initial load — market data is a
-    public endpoint on every exchange.
+    Market data is shared in Redis across all worker processes — only one
+    process needs to call load_markets() per exchange per 24h window.
+    Uses a credential-free instance for the initial load.
     """
-    now = time.monotonic()
-    cache_key = f"{exchange_name}:{'sandbox' if sandbox else 'live'}"
-    cached = _market_cache.get(cache_key)
-
+    r = _get_redis()
+    cache_key = f"markets:{exchange_name}:{'sandbox' if sandbox else 'live'}"
+    cached = r.get(cache_key)
     if cached is not None:
-        markets, loaded_at = cached
-        if now - loaded_at < MARKETS_RELOAD_INTERVAL:
-            return markets
-        logger.info("reloading_markets", exchange=exchange_name, sandbox=sandbox)
+        return json.loads(cached)
 
+    logger.info("loading_markets", exchange=exchange_name, sandbox=sandbox)
     temp = exchange_class({"enableRateLimit": True})
     if sandbox:
         temp.set_sandbox_mode(True)
     markets = temp.load_markets()
-    _market_cache[cache_key] = (markets, now)
+    r.setex(cache_key, MARKETS_RELOAD_INTERVAL, json.dumps(markets, default=str))
     logger.info("markets_loaded", exchange=exchange_name, sandbox=sandbox, pairs=len(markets))
     return markets
 

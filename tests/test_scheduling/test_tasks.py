@@ -306,7 +306,10 @@ def test_dispatch_schedules_enqueues_matching(mock_execute_buy, mock_config, app
         result = dispatch_schedules.apply().get()
 
     assert result["dispatched"] == ["test-btc"]
-    mock_execute_buy.delay.assert_called_once_with("default", "test-btc", fire_time.isoformat())
+    mock_execute_buy.apply_async.assert_called_once_with(
+        args=["default", "test-btc", fire_time.isoformat()],
+        queue="buys.binance",
+    )
 
 
 @patch("opendrip.scheduling.tasks._get_config")
@@ -322,7 +325,7 @@ def test_dispatch_schedules_skips_non_matching(mock_execute_buy, mock_config, ap
         result = dispatch_schedules.apply().get()
 
     assert result["dispatched"] == []
-    mock_execute_buy.delay.assert_not_called()
+    mock_execute_buy.apply_async.assert_not_called()
 
 
 @patch("opendrip.scheduling.tasks._get_config")
@@ -352,7 +355,7 @@ def test_dispatch_schedules_multiple_fire(mock_execute_buy, mock_config):
         result = dispatch_schedules.apply().get()
 
     assert set(result["dispatched"]) == {"s1", "s2", "s3"}
-    assert mock_execute_buy.delay.call_count == 3
+    assert mock_execute_buy.apply_async.call_count == 3
 
 
 @patch("opendrip.scheduling.tasks._get_config")
@@ -365,7 +368,7 @@ def test_dispatch_schedules_empty_config(mock_execute_buy, mock_config):
     result = dispatch_schedules.apply().get()
 
     assert result["dispatched"] == []
-    mock_execute_buy.delay.assert_not_called()
+    mock_execute_buy.apply_async.assert_not_called()
 
 
 @patch("opendrip.scheduling.tasks._get_config")
