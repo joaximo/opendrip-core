@@ -531,7 +531,121 @@ def test_dispatch_schedules_empty_config(mock_execute_buy, mock_config):
     mock_execute_buy.apply_async.assert_not_called()
 
 
-# ── circuit breaker ───────────────────────────────────────────────────────────
-# NOTE: circuit breaker tests need to be rewritten against the Redis-based
-# implementation (_circuit_is_open / _cb_record_failure use Redis keys).
-# Tracked as issue #4 in current-issues.md.
+# ── circuit breaker ─────────────────────────────────────────────────────────
+
+@patch("opendrip.scheduling.tasks._get_config")
+@patch("opendrip.scheduling.tasks.create_exchange")
+@patch("opendrip.scheduling.tasks.append_execution")
+def test_circuit_open_fast_fails(mock_append, mock_create, mock_config, app_config, mock_redis):
+    """OPEN state: task fast-fails without calling create_exchange."""
+    mock_config.return_value = app_config
+    mock_redis.exists.side_effect = lambda key: 1 if "opened" in key else 0
+
+    from opendrip.scheduling.tasks import execute_buy
+    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+
+    assert result["status"] == "skipped"
+    assert "circuit open" in result["reason"]
+    mock_create.assert_not_called()
+
+
+@patch("opendrip.scheduling.tasks._get_config")
+@patch("opendrip.scheduling.tasks.create_exchange")
+@patch("opendrip.scheduling.tasks.place_market_buy")
+@patch("opendrip.scheduling.tasks.append_execution")
+def test_circuit_half_open_elects_one_probe(mock_append, mock_buy, mock_create,
+                                             mock_config, app_config, mock_exchange,
+                                             successful_order, mock_redis):
+    """HALF-OPEN state: first task becomes probe (allowed through), second fast-fails."""
+    mock_config.return_value = app_config
+    mock_create.return_value = mock_exchange
+    mock_buy.return_value = successful_order
+
+    # cb:opened absent, cb:failures present → half-open
+    def exists_side_effect(key):
+        if "opened" in key:
+            return 0
+        if "failures" in key:
+            return 1
+        return 0
+
+    mock_redis.exists.side_effect = exists_side_effect
+
+    # First call: SET NX on cb:half-open succeeds → probe elected
+    # Second call: slot claim (also SET NX) succeeds
+    set_results = [True, True]  # half-open NX, claim NX
+    mock_redis.set.side_effect = lambda *a, **kw: set_results.pop(0) if set_results else True
+
+    from opendrip.scheduling.tasks import _circuit_is_open
+    assert _circuit_is_open("binance") is False  # probe elected
+
+    # Second task: SET NX on cb:half-open fails → fast-fail
+    mock_redis.set.side_effect = lambda *a, **kw: False
+    assert _circuit_is_open("binance") is True   # non-probe fast-fails
+
+
+@patch("opendrip.scheduling.tasks._get_config")
+@patch("opendrip.scheduling.tasks.create_exchange")
+@patch("opendrip.scheduling.tasks.place_market_buy")
+@patch("opendrip.scheduling.tasks.append_execution")
+def test_circuit_probe_success_clears_all_keys(mock_append, mock_buy, mock_create,
+                                                mock_config, app_config, mock_exchange,
+                                                successful_order, mock_redis):
+    """Probe success: all three CB keys are deleted."""
+    mock_config.return_value = app_config
+    mock_create.return_value = mock_exchange
+    mock_buy.return_value = successful_order
+
+    from opendrip.scheduling.tasks import _cb_record_success
+    _cb_record_success("binance")
+
+    deleted_keys = mock_redis.delete.call_args[0]
+    assert "cb:failures:binance" in deleted_keys
+    assert "cb:opened:binance" in deleted_keys
+    assert "cb:half-open:binance" in deleted_keys
+
+
+def test_circuit_probe_failure_reopens(mock_redis):
+    """Probe failure: cb:half-open deleted, cb:opened re-set."""
+    mock_redis.exists.side_effect = lambda key: 1 if "half-open" in key else 0
+
+    from opendrip.scheduling.tasks import _cb_record_failure
+    _cb_record_failure("binance")
+
+    mock_redis.delete.assert_called_once_with("cb:half-open:binance")
+    open_call = next(
+        c for c in mock_redis.set.call_args_list
+        if "cb:opened:binance" in c.args
+    )
+    assert open_call.kwargs.get("ex") == 300  # CIRCUIT_TIMEOUT
+
+
+def test_circuit_normal_failure_increments_counter(mock_redis):
+    """Normal CLOSED-state failure: pipeline increments counter."""
+    mock_redis.exists.return_value = 0  # no half-open key
+    pipe_mock = MagicMock()
+    pipe_mock.execute.return_value = [2, True]  # count=2, below threshold
+    mock_redis.pipeline.return_value = pipe_mock
+
+    from opendrip.scheduling.tasks import _cb_record_failure
+    _cb_record_failure("binance")
+
+    pipe_mock.incr.assert_called_once_with("cb:failures:binance")
+    mock_redis.set.assert_not_called()  # threshold not reached, circuit stays closed
+
+
+def test_circuit_opens_at_threshold(mock_redis):
+    """Failure counter reaching CIRCUIT_THRESHOLD opens the circuit."""
+    mock_redis.exists.return_value = 0
+    pipe_mock = MagicMock()
+    pipe_mock.execute.return_value = [5, True]  # count == CIRCUIT_THRESHOLD
+    mock_redis.pipeline.return_value = pipe_mock
+
+    from opendrip.scheduling.tasks import _cb_record_failure, CIRCUIT_THRESHOLD
+    _cb_record_failure("binance")
+
+    open_call = next(
+        c for c in mock_redis.set.call_args_list
+        if len(c.args) > 0 and "cb:opened:binance" in c.args
+    )
+    assert open_call.kwargs.get("ex") == 300  # CIRCUIT_TIMEOUT

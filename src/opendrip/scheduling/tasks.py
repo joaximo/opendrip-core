@@ -29,27 +29,33 @@ _config_mtime = None
 _config_lock = threading.RLock()
 _redis = None
 
-# Distributed circuit breaker — state is stored in Redis so all worker processes
-# share a consistent view of exchange health.
-# After CIRCUIT_THRESHOLD cumulative transient failures the circuit opens
-# and all tasks for that exchange fast-fail (status=skipped) until
-# CIRCUIT_TIMEOUT seconds have elapsed, at which point one probe is allowed
-# through. On a successful order the circuit resets immediately.
+# Distributed circuit breaker — 3-state machine stored in Redis.
+#
+# States:
+#   CLOSED    — normal operation; failures tracked by cb:failures key.
+#   OPEN      — fast-fail all tasks; cb:opened key present, TTL = CIRCUIT_TIMEOUT.
+#   HALF-OPEN — cb:opened has expired but cb:failures still exists; exactly one
+#               probe task is elected via cb:half-open (SET NX, TTL = HALF_OPEN_TTL).
+#               All other concurrent tasks fast-fail during the probe window.
+#
+# Transitions:
+#   CLOSED  → OPEN      : failures >= CIRCUIT_THRESHOLD
+#   OPEN    → HALF-OPEN : cb:opened TTL expires naturally
+#   HALF-OPEN → CLOSED  : probe succeeds (_cb_record_success deletes all CB keys)
+#   HALF-OPEN → OPEN    : probe fails (_cb_record_failure re-opens immediately)
 #
 # Redis keys:
-#   cb:failures:{exchange}  — INCR counter with TTL, auto-expires after CIRCUIT_TIMEOUT
+#   cb:failures:{exchange}  — INCR counter, TTL = CIRCUIT_TIMEOUT * 2
+#                             Must outlive cb:opened so half-open state is detectable.
 #   cb:opened:{exchange}    — timestamp (str) when circuit opened, TTL = CIRCUIT_TIMEOUT
+#   cb:half-open:{exchange} — probe lock (SET NX), TTL = HALF_OPEN_TTL
 #
 # Transient failures that count: NetworkError, ExchangeNotAvailable, RateLimitExceeded.
 # User-side failures that do NOT count: InsufficientFunds, AuthenticationError,
 # ExchangeError — these indicate a problem with the user's config, not the exchange.
-#
-# Design note: skipped buys are NOT retried. The buy for that time slot is
-# missed and recorded as skipped in history. DCA is a long-term strategy where
-# missing one buy during an outage is acceptable and preferable to flooding the
-# retry queue with hundreds of stalled tasks.
 CIRCUIT_THRESHOLD = 5    # cumulative transient failures before opening
-CIRCUIT_TIMEOUT = 300    # seconds before half-open probe attempt (5 minutes)
+CIRCUIT_TIMEOUT = 300    # seconds the circuit stays open (5 minutes)
+HALF_OPEN_TTL = 60       # seconds the probe window is held open
 
 
 SLOT_CLAIM_TTL = 3600   # 1 hour — long enough for all retries (max backoff ~10 min × 3)
@@ -115,23 +121,54 @@ def _get_redis() -> redis.Redis:
 
 
 def _circuit_is_open(exchange_name: str) -> bool:
-    """Return True if the circuit is open (fast-fail) for this exchange.
+    """Return True if this task should fast-fail (circuit OPEN or HALF-OPEN non-probe).
 
-    After CIRCUIT_TIMEOUT seconds the Redis key expires and the circuit
-    transitions to half-open — the next task acts as a probe. If the
-    probe succeeds, _cb_record_success() clears all state.
+    In HALF-OPEN state exactly one probe is elected via SET NX on cb:half-open.
+    The probe returns False (allowed through); all other concurrent tasks return True.
     """
     r = _get_redis()
-    return r.exists(f"cb:opened:{exchange_name}") == 1
+
+    # OPEN — cb:opened key is still alive
+    if r.exists(f"cb:opened:{exchange_name}"):
+        return True
+
+    # CLOSED — no failure history at all
+    if not r.exists(f"cb:failures:{exchange_name}"):
+        return False
+
+    # HALF-OPEN — cb:opened expired but failures record still exists.
+    # Elect exactly one probe via atomic SET NX.
+    is_probe = r.set(f"cb:half-open:{exchange_name}", "1", nx=True, ex=HALF_OPEN_TTL)
+    if is_probe:
+        logger.info("circuit_half_open_probe", exchange=exchange_name)
+        return False  # this task is the designated probe — allow through
+    return True       # another probe is already running — fast-fail
 
 
 def _cb_record_failure(exchange_name: str) -> None:
-    """Record a transient failure; open the circuit if the threshold is reached."""
+    """Record a transient failure.
+
+    In HALF-OPEN state (probe failed): re-opens the circuit immediately and
+    clears the probe lock so a future probe can be elected after the next timeout.
+
+    In CLOSED state: increments the failure counter and opens the circuit if the
+    threshold is reached.
+    """
     r = _get_redis()
+
+    # Probe failure — re-open immediately without touching the counter
+    if r.exists(f"cb:half-open:{exchange_name}"):
+        r.delete(f"cb:half-open:{exchange_name}")
+        r.set(f"cb:opened:{exchange_name}", str(time.time()), ex=CIRCUIT_TIMEOUT)
+        CIRCUIT_BREAKER_STATE.labels(exchange=exchange_name).set(1)
+        logger.warning("circuit_reopened_after_probe", exchange=exchange_name)
+        return
+
+    # Normal failure in CLOSED state
     failures_key = f"cb:failures:{exchange_name}"
     pipe = r.pipeline()
     pipe.incr(failures_key)
-    pipe.expire(failures_key, CIRCUIT_TIMEOUT * 2)
+    pipe.expire(failures_key, CIRCUIT_TIMEOUT * 2)  # must outlive cb:opened for half-open detection
     count, _ = pipe.execute()
     if count >= CIRCUIT_THRESHOLD:
         r.set(f"cb:opened:{exchange_name}", str(time.time()), ex=CIRCUIT_TIMEOUT)
@@ -140,9 +177,13 @@ def _cb_record_failure(exchange_name: str) -> None:
 
 
 def _cb_record_success(exchange_name: str) -> None:
-    """Reset the circuit breaker after a successful order."""
+    """Reset the circuit breaker after a successful order (including probe success)."""
     r = _get_redis()
-    r.delete(f"cb:failures:{exchange_name}", f"cb:opened:{exchange_name}")
+    r.delete(
+        f"cb:failures:{exchange_name}",
+        f"cb:opened:{exchange_name}",
+        f"cb:half-open:{exchange_name}",
+    )
     CIRCUIT_BREAKER_STATE.labels(exchange=exchange_name).set(0)
 
 
