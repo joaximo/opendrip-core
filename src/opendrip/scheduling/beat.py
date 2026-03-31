@@ -39,9 +39,15 @@ def should_fire(schedule: ScheduleConfig, now: datetime, buy_time: str) -> bool:
 
     match schedule.unit:
         case "hours":
+            # Count elapsed hours from a fixed reference point aligned to buy_hour.
+            # The naive (now.hour - buy_hour) % every formula breaks for values of
+            # every that don't divide 24: Python modulo wraps hours 0-23 instead of
+            # counting continuously across days, giving wrong results for e.g. every=5.
+            ref_dt = datetime(ref.year, ref.month, ref.day, buy_hour, 0, tzinfo=now.tzinfo)
+            elapsed_hours = int((now - ref_dt).total_seconds() // 3600)
             return (
                 now.minute == buy_minute
-                and (now.hour - buy_hour) % schedule.every == 0
+                and elapsed_hours % schedule.every == 0
             )
 
         case "days":

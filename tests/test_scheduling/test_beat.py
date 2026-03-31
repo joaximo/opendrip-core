@@ -49,8 +49,8 @@ def test_hourly_does_not_fire_at_wrong_minute():
 # ── unit=hours, every=4 ─────────────────────────────────────────────────────
 
 def test_every_4_hours_fires_at_correct_hours():
-    """buy_hour=9, every=4 → fires at hours where (hour - 9) % 4 == 0:
-    i.e., hours 1, 5, 9, 13, 17, 21."""
+    """buy_hour=9 (ref=2024-01-01 09:00), every=4 → elapsed hours 0,4,8,12,16,20
+    map to hours 9,13,17,21,1,5 on the ref day."""
     s = _schedule(every=4, unit="hours")
     for h in (1, 5, 9, 13, 17, 21):
         assert should_fire(s, _dt(hour=h, minute=30), BUY_TIME), f"should fire at hour {h}"
@@ -60,6 +60,41 @@ def test_every_4_hours_does_not_fire_at_wrong_hours():
     s = _schedule(every=4, unit="hours")
     for h in (0, 2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19, 20, 22, 23):
         assert not should_fire(s, _dt(hour=h, minute=30), BUY_TIME), f"should not fire at hour {h}"
+
+
+# ── unit=hours, every=5 (non-divisor of 24 — was broken before fix) ──────────
+
+def test_every_5_hours_fires_at_correct_hours():
+    """buy_hour=9, every=5. From ref 2024-01-01 09:00, valid fire hours on day 0
+    are 09 (elapsed=0), 14 (elapsed=5), 19 (elapsed=10); on day 1: 00 (elapsed=15),
+    05 (elapsed=20). The old (hour - buy_hour) % 5 formula gave wrong results here."""
+    s = _schedule(every=5, unit="hours", start_date=date(2024, 1, 1))
+    # Day 0 fires
+    for h in (9, 14, 19):
+        assert should_fire(s, _dt(day=1, hour=h, minute=30), BUY_TIME), f"day 0 hour {h}"
+    # Day 1 fires (elapsed 15 and 20)
+    assert should_fire(s, _dt(day=2, hour=0, minute=30), BUY_TIME), "day 1 hour 0"
+    assert should_fire(s, _dt(day=2, hour=5, minute=30), BUY_TIME), "day 1 hour 5"
+
+
+def test_every_5_hours_does_not_fire_at_wrong_hours():
+    """Hours adjacent to valid slots must not fire."""
+    s = _schedule(every=5, unit="hours", start_date=date(2024, 1, 1))
+    for h in (10, 11, 12, 13, 15, 16, 17, 18, 20, 21, 22, 23):
+        assert not should_fire(s, _dt(day=1, hour=h, minute=30), BUY_TIME), f"should not fire at hour {h}"
+
+
+def test_every_7_hours_fires_at_correct_hours():
+    """buy_hour=9, every=7. Valid fire hours: 9 (elapsed=0), 16 (elapsed=7),
+    23 (elapsed=14), 6 next day (elapsed=21)."""
+    s = _schedule(every=7, unit="hours", start_date=date(2024, 1, 1))
+    assert should_fire(s, _dt(day=1, hour=9, minute=30), BUY_TIME),  "hour 9"
+    assert should_fire(s, _dt(day=1, hour=16, minute=30), BUY_TIME), "hour 16"
+    assert should_fire(s, _dt(day=1, hour=23, minute=30), BUY_TIME), "hour 23"
+    assert should_fire(s, _dt(day=2, hour=6, minute=30), BUY_TIME),  "next day hour 6"
+    # Should not fire at adjacent hours
+    assert not should_fire(s, _dt(day=1, hour=10, minute=30), BUY_TIME)
+    assert not should_fire(s, _dt(day=1, hour=22, minute=30), BUY_TIME)
 
 
 # ── unit=days, every=1 ──────────────────────────────────────────────────────
