@@ -1,4 +1,5 @@
 import json
+import time
 
 import ccxt
 import redis as redis_lib
@@ -10,6 +11,8 @@ logger = structlog.get_logger()
 
 SUPPORTED_EXCHANGES: list[str] = ccxt.exchanges
 MARKETS_RELOAD_INTERVAL = 86400  # 24 hours
+MARKETS_LOCK_TTL = 30            # seconds — lock expires if winner dies mid-load
+MARKETS_LOCK_POLL = 0.5          # seconds between cache retries while waiting
 
 # Market data is stored in Redis so all worker processes share a single cache.
 # Key: "markets:{exchange_name}:{live|sandbox}"  TTL: MARKETS_RELOAD_INTERVAL
@@ -26,24 +29,44 @@ def _get_redis() -> redis_lib.Redis:
 def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
     """Return cached market data for this exchange, refreshing every 24h.
 
-    Market data is shared in Redis across all worker processes — only one
-    process needs to call load_markets() per exchange per 24h window.
-    Uses a credential-free instance for the initial load.
+    Uses a distributed Redis lock to prevent cache stampedes: when the cache
+    expires, exactly one worker reloads it while others wait and read from cache
+    once it's ready. If the lock-holder crashes, the lock TTL ensures it expires
+    and a subsequent caller will take over. Raises RuntimeError on timeout.
     """
     r = _get_redis()
-    cache_key = f"markets:{exchange_name}:{'sandbox' if sandbox else 'live'}"
-    cached = r.get(cache_key)
-    if cached is not None:
-        return json.loads(cached)
+    mode = "sandbox" if sandbox else "live"
+    cache_key = f"markets:{exchange_name}:{mode}"
+    lock_key = f"markets:lock:{exchange_name}:{mode}"
 
-    logger.info("loading_markets", exchange=exchange_name, sandbox=sandbox)
-    temp = exchange_class({"enableRateLimit": True})
-    if sandbox:
-        temp.set_sandbox_mode(True)
-    markets = temp.load_markets()
-    r.setex(cache_key, MARKETS_RELOAD_INTERVAL, json.dumps(markets, default=str))
-    logger.info("markets_loaded", exchange=exchange_name, sandbox=sandbox, pairs=len(markets))
-    return markets
+    deadline = time.monotonic() + MARKETS_LOCK_TTL
+
+    while True:
+        cached = r.get(cache_key)
+        if cached is not None:
+            return json.loads(cached)
+
+        # Cache miss — try to become the loader
+        if r.set(lock_key, "1", nx=True, ex=MARKETS_LOCK_TTL):
+            try:
+                logger.info("loading_markets", exchange=exchange_name, sandbox=sandbox)
+                temp = exchange_class({"enableRateLimit": True})
+                if sandbox:
+                    temp.set_sandbox_mode(True)
+                markets = temp.load_markets()
+                r.setex(cache_key, MARKETS_RELOAD_INTERVAL, json.dumps(markets, default=str))
+                logger.info("markets_loaded", exchange=exchange_name, sandbox=sandbox, pairs=len(markets))
+                return markets
+            finally:
+                r.delete(lock_key)
+
+        # Another worker holds the lock — wait and retry
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Timed out waiting for market data for {exchange_name} — "
+                f"loader may have crashed (lock TTL={MARKETS_LOCK_TTL}s)"
+            )
+        time.sleep(MARKETS_LOCK_POLL)
 
 
 def create_exchange(
