@@ -171,6 +171,31 @@ def test_biweekly_does_not_fire_on_wrong_day():
     assert not should_fire(s, _dt(day=2, hour=9, minute=30), BUY_TIME)  # Tuesday
 
 
+# ── unit=weeks, every=2 with non-Monday day_of_week (was broken before fix) ──
+
+def test_biweekly_friday_fires_on_correct_fridays():
+    """every=2 weeks on Friday (4). ref=2024-01-01 (Monday).
+    First Friday on/after ref = 2024-01-05 (days_to_first=4).
+    Week 0 (Jan 5) fires, week 1 (Jan 12) skips, week 2 (Jan 19) fires.
+    The old code anchored to Monday ref, so the firing Fridays were misaligned."""
+    s = _schedule(every=2, unit="weeks", day_of_week=4, start_date=date(2024, 1, 1))
+    # 2024-01-05 is the first Friday on/after ref → week 0 → fires
+    assert should_fire(s, _dt(day=5, hour=9, minute=30), BUY_TIME),  "week 0 (Jan 5)"
+    # 2024-01-12 → week 1 → skips
+    assert not should_fire(s, _dt(day=12, hour=9, minute=30), BUY_TIME), "week 1 (Jan 12)"
+    # 2024-01-19 → week 2 → fires
+    assert should_fire(s, _dt(day=19, hour=9, minute=30), BUY_TIME), "week 2 (Jan 19)"
+
+
+def test_biweekly_wednesday_fires_on_correct_weeks():
+    """every=2 weeks on Wednesday (2). ref=2024-01-01 (Monday).
+    First Wednesday on/after ref = 2024-01-03 (days_to_first=2)."""
+    s = _schedule(every=2, unit="weeks", day_of_week=2, start_date=date(2024, 1, 1))
+    assert should_fire(s, _dt(day=3, hour=9, minute=30), BUY_TIME),   "week 0 (Jan 3)"
+    assert not should_fire(s, _dt(day=10, hour=9, minute=30), BUY_TIME), "week 1 (Jan 10)"
+    assert should_fire(s, _dt(day=17, hour=9, minute=30), BUY_TIME),  "week 2 (Jan 17)"
+
+
 # ── unit=months, every=1 ────────────────────────────────────────────────────
 
 def test_monthly_fires_on_correct_day_and_time():

@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from opendrip.config.models import ScheduleConfig
 
@@ -58,11 +58,18 @@ def should_fire(schedule: ScheduleConfig, now: datetime, buy_time: str) -> bool:
             )
 
         case "weeks":
+            # Anchor the week count to the first occurrence of day_of_week on or
+            # after ref. Without this, the count is relative to ref's weekday,
+            # so "every 2 weeks on Friday" fires on different Fridays depending
+            # on how ref's Monday aligns to that Friday.
+            days_to_first = (schedule.day_of_week - ref.weekday()) % 7
+            first_occurrence = ref + timedelta(days=days_to_first)
+            weeks_elapsed = (now.date() - first_occurrence).days // 7
             return (
                 now.hour == buy_hour
                 and now.minute == buy_minute
                 and now.weekday() == schedule.day_of_week
-                and ((now.date() - ref).days // 7) % schedule.every == 0
+                and weeks_elapsed % schedule.every == 0
             )
 
         case "months":
