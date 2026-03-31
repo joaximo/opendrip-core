@@ -192,8 +192,8 @@ def _frequency_type(schedule) -> str:
     return schedule.unit if schedule.unit else "days_of_week"
 
 
-@celery_app.task
-def dispatch_schedules() -> dict:
+@celery_app.task(bind=True)
+def dispatch_schedules(self: Task) -> dict:
     """
     Dispatcher task — fires every minute via Celery Beat.
     Reads config and enqueues execute_buy for each schedule
@@ -202,7 +202,14 @@ def dispatch_schedules() -> dict:
     from opendrip.scheduling.beat import should_fire
 
     config = _get_config()
-    now = datetime.now(timezone.utc)
+
+    # Use Beat's intended ETA as the reference time, not the wall clock.
+    # If the dispatcher sits in the queue under load and executes late, wall
+    # clock time would point to the wrong minute and should_fire() would miss
+    # every schedule that was due. self.request.eta is the time Beat planned
+    # for this tick; fall back to now() only when called outside of Beat.
+    now = self.request.eta or datetime.now(timezone.utc)
+
     user_id = Settings().user_id
     dispatched = []
 

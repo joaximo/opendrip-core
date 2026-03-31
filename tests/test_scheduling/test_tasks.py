@@ -531,6 +531,28 @@ def test_dispatch_schedules_empty_config(mock_execute_buy, mock_config):
     mock_execute_buy.apply_async.assert_not_called()
 
 
+@patch("opendrip.scheduling.tasks._get_config")
+@patch("opendrip.scheduling.tasks.execute_buy")
+def test_dispatch_uses_eta_not_wall_clock(mock_execute_buy, mock_config, app_config):
+    """Dispatcher must use self.request.eta (Beat's intended time) rather than
+    wall clock. This prevents missing buys when the task executes late."""
+    eta_time = datetime(2024, 1, 1, 9, 0, tzinfo=timezone.utc)   # correct minute
+    wall_time = datetime(2024, 1, 1, 9, 1, tzinfo=timezone.utc)  # 1 minute late
+    mock_config.return_value = app_config
+
+    from opendrip.scheduling.tasks import dispatch_schedules
+    # Patch datetime.now to return the late wall time; ETA is the correct time.
+    with patch("opendrip.scheduling.tasks.datetime") as mock_dt:
+        mock_dt.now.return_value = wall_time
+        mock_dt.fromisoformat = datetime.fromisoformat
+        # Apply with eta so self.request.eta is set to the intended fire time.
+        result = dispatch_schedules.apply(eta=eta_time).get()
+
+    # Should have fired based on eta (09:00), not wall clock (09:01)
+    assert result["dispatched"] == ["test-btc"]
+    mock_execute_buy.apply_async.assert_called_once()
+
+
 # ── circuit breaker ─────────────────────────────────────────────────────────
 
 @patch("opendrip.scheduling.tasks._get_config")
