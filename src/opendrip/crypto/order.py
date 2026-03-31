@@ -51,7 +51,19 @@ def place_market_buy(
 
     order = exchange.create_market_buy_order(pair, base_amount)
 
-    # Post-fill slippage check
+    # Post-fill slippage check — warn only, never reject.
+    #
+    # Slippage is the difference between the price fetched before placing the
+    # order and the actual fill price. For DCA, slippage is expected and
+    # acceptable: the strategy buys small fixed amounts at regular intervals
+    # regardless of price, so a 1-2% slippage on a $100 weekly buy is $1-2
+    # extra and averages out over time. Cancelling or rejecting a DCA buy
+    # because of normal market slippage defeats the entire strategy.
+    #
+    # The threshold exists purely as an observability signal: unusually high
+    # slippage (>2%) can indicate an illiquid market, a wrong trading pair,
+    # or an exchange issue worth investigating — but the order is already
+    # filled by the time we measure it, so rejection is not possible anyway.
     fill_price = order.get("average")
     if fill_price and current_price > 0:
         slippage_pct = round(abs(fill_price - current_price) / current_price * 100, 4)
