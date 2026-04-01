@@ -16,6 +16,11 @@ def append_execution(record: dict) -> None:
 
     Each line is a self-contained JSON object. Uses fcntl.flock for
     cross-process safety (Celery prefork workers are separate processes).
+
+    NOTE: fcntl.flock requires a local filesystem. It may not provide
+    reliable locking on NFS mounts or some Docker volume drivers.
+    Self-hosters using network-attached storage should ensure their
+    history_file path is on a local disk.
     """
     record["logged_at"] = datetime.now(timezone.utc).isoformat()
 
