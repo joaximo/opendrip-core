@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 
 import ccxt
@@ -22,12 +23,15 @@ MARKETS_LOCK_POLL = 0.5  # seconds between cache retries while waiting
 #                                      successful load; never used for normal reads
 #   markets:lock:{exchange}:{mode}   — SET NX mutex for stampede prevention
 _redis_client: redis_lib.Redis | None = None
+_redis_lock = threading.Lock()
 
 
 def _get_redis() -> redis_lib.Redis:
     global _redis_client
     if _redis_client is None:
-        _redis_client = redis_lib.Redis.from_url(Settings().redis_url, decode_responses=True)
+        with _redis_lock:
+            if _redis_client is None:
+                _redis_client = redis_lib.Redis.from_url(Settings().redis_url, decode_responses=True)
     return _redis_client
 
 

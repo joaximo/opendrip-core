@@ -31,96 +31,15 @@ _config = None
 _config_mtime = None
 _config_lock = threading.RLock()
 _redis = None
-
-# Distributed circuit breaker — 3-state machine stored in Redis.
-#
-# States:
-#   CLOSED    — normal operation; failures tracked by cb:failures key.
-#   OPEN      — fast-fail all tasks; cb:opened key present, TTL = CIRCUIT_TIMEOUT.
-#   HALF-OPEN — cb:opened has expired but cb:failures still exists; exactly one
-#               probe task is elected via cb:half-open (SET NX, TTL = HALF_OPEN_TTL).
-#               All other concurrent tasks fast-fail during the probe window.
-#
-# Transitions:
-#   CLOSED  → OPEN      : failures >= CIRCUIT_THRESHOLD
-#   OPEN    → HALF-OPEN : cb:opened TTL expires naturally
-#   HALF-OPEN → CLOSED  : probe succeeds (_cb_record_success deletes all CB keys)
-#   HALF-OPEN → OPEN    : probe fails (_cb_record_failure re-opens immediately)
-#
-# Redis keys:
-#   cb:failures:{exchange}  — INCR counter, TTL = CIRCUIT_TIMEOUT * 2
-#                             Must outlive cb:opened so half-open state is detectable.
-#   cb:opened:{exchange}    — timestamp (str) when circuit opened, TTL = CIRCUIT_TIMEOUT
-#   cb:half-open:{exchange} — probe lock (SET NX), TTL = HALF_OPEN_TTL
-#
-# Transient failures that count: NetworkError, ExchangeNotAvailable, RateLimitExceeded.
-# User-side failures that do NOT count: InsufficientFunds, AuthenticationError,
-# ExchangeError — these indicate a problem with the user's config, not the exchange.
-CIRCUIT_THRESHOLD = 5  # cumulative transient failures before opening
-CIRCUIT_TIMEOUT = 300  # seconds the circuit stays open (5 minutes)
-HALF_OPEN_TTL = 60  # seconds the probe window is held open
-
-
-SLOT_CLAIM_TTL = 3600  # 1 hour — long enough for all retries (max backoff ~10 min × 3)
-
-
-def _slot_keys(user_id: str, schedule_name: str, scheduled_at: str, is_sub_daily: bool) -> tuple[str, str]:
-    """Return (claim_key, done_key) for this execution slot.
-
-    claim_key — held for the duration of a single attempt; released on failure so
-                retries can re-acquire. Prevents two workers from executing the
-                same slot concurrently.
-    done_key  — written only after a successful order; TTL = slot interval length.
-                Prevents duplicate buys across retries, Beat restarts, and redeliveries.
-
-    Keys are NOT scoped to a task ID, so retries with new Celery task IDs pass through
-    correctly (they re-acquire claim_key on each attempt; done_key blocks only after success).
-    """
-    dt = datetime.fromisoformat(scheduled_at)
-    slot = dt.strftime("%Y-%m-%dT%H") if is_sub_daily else dt.strftime("%Y-%m-%d")
-    base = f"slot:{user_id}:{schedule_name}:{slot}"
-    return f"{base}:claim", f"{base}:done"
-
-
-def _slot_done_ttl(schedule) -> int:
-    """Return the TTL for done_key — just long enough to cover the slot interval."""
-    if schedule.days_of_week is not None:
-        return 86400  # fires at most once per day
-    match schedule.unit:
-        case "hours":
-            return schedule.every * 3600
-        case "days":
-            return schedule.every * 86400
-        case "weeks":
-            return schedule.every * 7 * 86400
-        case "months":
-            return schedule.every * 31 * 86400
-        case _:
-            return 86400
-
-
-def _get_config():
-    global _config, _config_mtime
-    from pathlib import Path
-
-    config_path = Path(Settings().config_path)
-    try:
-        current_mtime = config_path.stat().st_mtime
-    except FileNotFoundError:
-        current_mtime = None
-
-    with _config_lock:
-        if _config is None or current_mtime != _config_mtime:
-            _config = load_config(str(config_path))
-            _config_mtime = current_mtime
-            logger.info("config_loaded", path=str(config_path), mtime=current_mtime)
-    return _config
+_redis_lock = threading.Lock()
 
 
 def _get_redis() -> redis.Redis:
     global _redis
     if _redis is None:
-        _redis = redis.Redis.from_url(Settings().redis_url, decode_responses=True)
+        with _redis_lock:
+            if _redis is None:
+                _redis = redis.Redis.from_url(Settings().redis_url, decode_responses=True)
     return _redis
 
 
