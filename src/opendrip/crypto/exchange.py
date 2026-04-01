@@ -10,11 +10,11 @@ from opendrip.config.settings import Settings
 logger = structlog.get_logger()
 
 SUPPORTED_EXCHANGES: list[str] = ccxt.exchanges
-MARKETS_RELOAD_INTERVAL = 86400   # 24 hours — normal refresh TTL
-MARKETS_STALE_TTL = 86400 * 7    # 7 days — stale backup survives extended outages
-MARKETS_RETRY_INTERVAL = 3600    # 1 hour — retry TTL when load_markets() fails
-MARKETS_LOCK_TTL = 30            # seconds — lock expires if winner dies mid-load
-MARKETS_LOCK_POLL = 0.5          # seconds between cache retries while waiting
+MARKETS_RELOAD_INTERVAL = 86400  # 24 hours — normal refresh TTL
+MARKETS_STALE_TTL = 86400 * 7  # 7 days — stale backup survives extended outages
+MARKETS_RETRY_INTERVAL = 3600  # 1 hour — retry TTL when load_markets() fails
+MARKETS_LOCK_TTL = 30  # seconds — lock expires if winner dies mid-load
+MARKETS_LOCK_POLL = 0.5  # seconds between cache retries while waiting
 
 # Redis keys used per exchange+mode:
 #   markets:{exchange}:{mode}        — hot cache, TTL=24h (or 1h during outage)
@@ -113,14 +113,21 @@ def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
 
 
 def create_exchange(
-    exchange_name: str, api_key: str, api_secret: str,
-    passphrase: str | None = None, sandbox: bool = False,
+    exchange_name: str,
+    api_key: str,
+    api_secret: str,
+    passphrase: str | None = None,
+    sandbox: bool = False,
 ) -> ccxt.Exchange:
     """Create a ccxt exchange instance with injected cached market data.
 
     Market data is cached per exchange for 24h and shared across all users.
     Each call returns a fresh authenticated instance — credentials are never
     stored beyond the task that calls this function.
+
+    Markets are injected after construction, which is the standard ccxt pattern
+    (load_markets() also sets exchange.markets post-construction). The exchange
+    instance is not returned or used until markets are fully populated.
     """
     exchange_class = getattr(ccxt, exchange_name, None)
     if exchange_class is None:
@@ -141,8 +148,10 @@ def create_exchange(
 
     # Inject cached market data — no load_markets() network call on the
     # authenticated instance. The cache is warmed by a credential-free temp
-    # instance inside _get_markets().
-    exchange.markets = _get_markets(exchange_name, exchange_class, sandbox)
+    # instance inside _get_markets(). This is the standard ccxt pattern:
+    # load_markets() also sets exchange.markets after construction.
+    markets = _get_markets(exchange_name, exchange_class, sandbox)
+    exchange.markets = markets
 
     return exchange
 
