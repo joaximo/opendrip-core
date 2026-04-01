@@ -121,6 +121,10 @@ OpenDrip Core runs as 3 Docker containers:
 
 Each buy task: connects to exchange, validates balance, places a market buy order, and appends the result to `history.jsonl`. Exchange instances are created per-task with no shared state between workers.
 
+### Limitations
+
+- **Adding a new exchange type requires a worker restart.** The worker derives its queue list from `config.yaml` at startup. If you add a new exchange to your config, restart the worker so it begins listening on the new `buys.<exchange>` queue. Tasks dispatched before the restart will sit in Redis until the worker restarts.
+
 ### Error Handling
 
 - **Transient errors** (rate limits, network issues, exchange downtime): retried up to 3 times with exponential backoff (60s, 120s, 240s)
