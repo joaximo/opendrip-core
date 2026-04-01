@@ -28,7 +28,7 @@ def place_market_buy(
         raise ValueError(f"Order amount {fiat_amount} below exchange minimum {min_cost} for {pair}")
 
     # Strategy 1: Use cost-based order if the exchange supports it
-    if exchange.has.get("createMarketBuyOrderWithCost"):
+    if (exchange.has or {}).get("createMarketBuyOrderWithCost"):
         logger.info("placing_cost_order", exchange=exchange.id, pair=pair, cost=fiat_amount)
         return exchange.create_market_buy_order_with_cost(pair, fiat_amount)
 

@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import redis
@@ -11,6 +12,12 @@ logger = structlog.get_logger()
 
 _redis_clients: dict[str, redis.Redis] = {}
 _redis_lock = threading.Lock()
+
+# Simple rate limiter for /metrics — cache the last generated output
+# for METRICS_CACHE_TTL seconds to avoid repeated expensive generation.
+METRICS_CACHE_TTL = 10  # seconds
+_metrics_cache = {"data": None, "timestamp": 0.0}
+_metrics_cache_lock = threading.Lock()
 
 
 def _get_redis(url: str) -> redis.Redis:
@@ -62,9 +69,17 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(body.encode())
 
     def _handle_metrics(self):
-        from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
-        data = generate_latest()
+        now = time.monotonic()
+        with _metrics_cache_lock:
+            if now - _metrics_cache["timestamp"] < METRICS_CACHE_TTL:
+                data = _metrics_cache["data"]
+            else:
+                data = generate_latest()
+                _metrics_cache["data"] = data
+                _metrics_cache["timestamp"] = now
+
         self.send_response(200)
         self.send_header("Content-Type", CONTENT_TYPE_LATEST)
         self.end_headers()
@@ -75,8 +90,9 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 
 def start_health_server(port: int = 8080) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    host = getattr(settings, "health_check_host", "0.0.0.0")
+    server = ThreadingHTTPServer((host, port), HealthHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    logger.info("health_server_started", port=port)
+    logger.info("health_server_started", host=host, port=port)
     return server

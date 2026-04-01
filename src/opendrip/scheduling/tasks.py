@@ -196,12 +196,12 @@ def dispatch_schedules(self: Task) -> dict:
 
 @celery_app.task(
     bind=True,
+    ignore_result=True,
     max_retries=3,
     default_retry_delay=60,  # Wait 60s before first retry
     retry_backoff=True,  # Exponential backoff: 60s, 120s, 240s
     retry_backoff_max=300,  # Cap at 5 minutes
     retry_jitter=True,  # Randomness to prevent thundering herd
-    acks_late=True,
     time_limit=120,  # Hard kill after 2 minutes
     soft_time_limit=90,  # Raise SoftTimeLimitExceeded after 90 seconds
 )
@@ -486,14 +486,17 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         return {"status": "failed", "reason": str(exc)}
 
 
-def _record_execution(user_id, schedule_name, exchange_name, schedule, status, error=None, order=None):
+def _record_execution(
+    user_id, schedule_name, exchange_name, schedule, status, error=None, order=None, executed_at=None
+):
     """Append execution record to history.jsonl.
 
     All exceptions are caught and logged — a history write failure must never
     crash the task or prevent the buy result from being returned.
     """
     try:
-        fee_amount = order.get("fee", {}).get("cost") if order else None
+        fee_data = (order.get("fee") or {}) if order else {}
+        fee_amount = fee_data.get("cost") if fee_data else None
         fee_percentage = None
         if fee_amount is not None and order and order.get("cost") and order["cost"] > 0:
             fee_percentage = round(fee_amount / order["cost"] * 100, 4)
@@ -509,12 +512,12 @@ def _record_execution(user_id, schedule_name, exchange_name, schedule, status, e
                 "price": order.get("average") if order else None,
                 "fee_amount": fee_amount,
                 "fee_percentage": fee_percentage,
-                "fee_currency": order.get("fee", {}).get("currency") if order else None,
+                "fee_currency": fee_data.get("currency") if fee_data else None,
                 "slippage_pct": order.get("slippage_pct") if order else None,
                 "status": status,
                 "error": error,
                 "order_id": order.get("id") if order else None,
-                "executed_at": datetime.now(timezone.utc).isoformat(),
+                "executed_at": executed_at or datetime.now(timezone.utc).isoformat(),
             }
         )
     except Exception:

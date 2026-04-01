@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     worker_concurrency: int = 4
     max_slippage_percent: float = 2.0
     health_check_port: int = 8080
+    health_check_host: str = "127.0.0.1"
     health_check_enabled: bool = True
     user_id: str = "default"
     config_path: str = "config.yaml"
