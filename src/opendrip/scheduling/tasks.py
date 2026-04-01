@@ -160,10 +160,22 @@ def _cb_record_failure(exchange_name: str) -> None:
     """
     r = _get_redis()
 
-    # Probe failure — re-open immediately without touching the counter
-    if r.exists(f"cb:half-open:{exchange_name}"):
-        r.delete(f"cb:half-open:{exchange_name}")
-        r.set(f"cb:opened:{exchange_name}", str(time.time()), ex=CIRCUIT_TIMEOUT)
+    # Probe failure — re-open immediately without touching the counter.
+    # Use a Lua script to atomically check-and-delete the half-open key
+    # and set the opened key, preventing a TOCTOU race where two tasks
+    # both see the half-open key and both attempt to re-open.
+    half_open_key = f"cb:half-open:{exchange_name}"
+    opened_key = f"cb:opened:{exchange_name}"
+    lua_probe = """
+    if redis.call('exists', KEYS[1]) == 1 then
+        redis.call('del', KEYS[1])
+        redis.call('set', KEYS[2], ARGV[1], 'ex', ARGV[2])
+        return 1
+    end
+    return 0
+    """
+    is_probe = r.eval(lua_probe, 2, half_open_key, opened_key, str(time.time()), CIRCUIT_TIMEOUT)
+    if is_probe:
         CIRCUIT_BREAKER_STATE.labels(exchange=exchange_name).set(1)
         logger.warning("circuit_reopened_after_probe", exchange=exchange_name)
         return
