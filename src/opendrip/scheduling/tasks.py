@@ -13,8 +13,11 @@ from opendrip.crypto.exchange import create_exchange
 from opendrip.crypto.order import place_market_buy
 from opendrip.history.writer import append_execution
 from opendrip.metrics import (
-    BUY_TOTAL, BUY_DURATION_SECONDS, DISPATCH_TOTAL,
-    DISPATCH_SCHEDULES_FIRED, CIRCUIT_BREAKER_STATE,
+    BUY_TOTAL,
+    BUY_DURATION_SECONDS,
+    DISPATCH_TOTAL,
+    DISPATCH_SCHEDULES_FIRED,
+    CIRCUIT_BREAKER_STATE,
 )
 from opendrip.scheduling.app import celery_app
 
@@ -53,12 +56,12 @@ _redis = None
 # Transient failures that count: NetworkError, ExchangeNotAvailable, RateLimitExceeded.
 # User-side failures that do NOT count: InsufficientFunds, AuthenticationError,
 # ExchangeError — these indicate a problem with the user's config, not the exchange.
-CIRCUIT_THRESHOLD = 5    # cumulative transient failures before opening
-CIRCUIT_TIMEOUT = 300    # seconds the circuit stays open (5 minutes)
-HALF_OPEN_TTL = 60       # seconds the probe window is held open
+CIRCUIT_THRESHOLD = 5  # cumulative transient failures before opening
+CIRCUIT_TIMEOUT = 300  # seconds the circuit stays open (5 minutes)
+HALF_OPEN_TTL = 60  # seconds the probe window is held open
 
 
-SLOT_CLAIM_TTL = 3600   # 1 hour — long enough for all retries (max backoff ~10 min × 3)
+SLOT_CLAIM_TTL = 3600  # 1 hour — long enough for all retries (max backoff ~10 min × 3)
 
 
 def _slot_keys(user_id: str, schedule_name: str, scheduled_at: str, is_sub_daily: bool) -> tuple[str, str]:
@@ -99,6 +102,7 @@ def _slot_done_ttl(schedule) -> int:
 def _get_config():
     global _config, _config_mtime
     from pathlib import Path
+
     config_path = Path(Settings().config_path)
     try:
         current_mtime = config_path.stat().st_mtime
@@ -142,7 +146,7 @@ def _circuit_is_open(exchange_name: str) -> bool:
     if is_probe:
         logger.info("circuit_half_open_probe", exchange=exchange_name)
         return False  # this task is the designated probe — allow through
-    return True       # another probe is already running — fast-fail
+    return True  # another probe is already running — fast-fail
 
 
 def _cb_record_failure(exchange_name: str) -> None:
@@ -192,6 +196,9 @@ def _frequency_type(schedule) -> str:
     return schedule.unit if schedule.unit else "days_of_week"
 
 
+DISPATCH_LOCK_TTL = 55  # seconds — less than the 60s beat interval
+
+
 @celery_app.task(bind=True)
 def dispatch_schedules(self: Task) -> dict:
     """
@@ -210,27 +217,47 @@ def dispatch_schedules(self: Task) -> dict:
     # for this tick; fall back to now() only when called outside of Beat.
     now = self.request.eta or datetime.now(timezone.utc)
 
+    # If eta is stale (>30s in the past), fall back to wall clock to avoid
+    # evaluating schedules against a minute that has already passed.
+    if self.request.eta is not None:
+        drift = (now - datetime.now(timezone.utc)).total_seconds()
+        if drift < -30:
+            now = datetime.now(timezone.utc)
+
     user_id = Settings().user_id
     dispatched = []
+
+    # Distributed dispatch lock: prevent overlapping ticks from enqueuing
+    # duplicate tasks for the same schedule in the same minute.
+    r = _get_redis()
+    minute_key = now.strftime("%Y-%m-%dT%H:%M")
+    dispatch_lock = f"dispatch:{user_id}:{minute_key}"
+    if not r.set(dispatch_lock, "1", nx=True, ex=DISPATCH_LOCK_TTL):
+        logger.info("dispatch_lock_skip", minute=minute_key)
+        return {"dispatched": [], "reason": "another tick is already running"}
 
     DISPATCH_TOTAL.inc()
     scheduled_at = now.isoformat()
     for name, schedule in config.schedules.items():
-        if should_fire(schedule, now, config.buy_time):
-            exchange_conf = config.exchanges.get(schedule.exchange)
-            if exchange_conf is None:
-                logger.error("dispatcher_exchange_not_found", schedule=name, exchange=schedule.exchange)
-                continue
-            exchange_name = exchange_conf.exchange
-            execute_buy.apply_async(
-                args=[user_id, name, scheduled_at],
-                queue=f"buys.{exchange_name}",
-            )
-            dispatched.append(name)
-            DISPATCH_SCHEDULES_FIRED.labels(
-                exchange=exchange_name,
-                frequency_type=schedule.unit if schedule.unit else "days_of_week",
-            ).inc()
+        try:
+            if should_fire(schedule, now, config.buy_time):
+                exchange_conf = config.exchanges.get(schedule.exchange)
+                if exchange_conf is None:
+                    logger.error("dispatcher_exchange_not_found", schedule=name, exchange=schedule.exchange)
+                    continue
+                exchange_name = exchange_conf.exchange
+                execute_buy.apply_async(
+                    args=[user_id, name, scheduled_at],
+                    queue=f"buys.{exchange_name}",
+                )
+                dispatched.append(name)
+                DISPATCH_SCHEDULES_FIRED.labels(
+                    exchange=exchange_name,
+                    frequency_type=schedule.unit if schedule.unit else "days_of_week",
+                ).inc()
+        except Exception:
+            logger.exception("dispatcher_schedule_error", schedule=name)
+            continue
 
     logger.info("dispatcher_tick", dispatched=dispatched, count=len(dispatched))
     return {"dispatched": dispatched}
@@ -239,13 +266,13 @@ def dispatch_schedules(self: Task) -> dict:
 @celery_app.task(
     bind=True,
     max_retries=3,
-    default_retry_delay=60,         # Wait 60s before first retry
-    retry_backoff=True,             # Exponential backoff: 60s, 120s, 240s
-    retry_backoff_max=300,          # Cap at 5 minutes
-    retry_jitter=True,              # Randomness to prevent thundering herd
+    default_retry_delay=60,  # Wait 60s before first retry
+    retry_backoff=True,  # Exponential backoff: 60s, 120s, 240s
+    retry_backoff_max=300,  # Cap at 5 minutes
+    retry_jitter=True,  # Randomness to prevent thundering herd
     acks_late=True,
-    time_limit=120,                 # Hard kill after 2 minutes
-    soft_time_limit=90,             # Raise SoftTimeLimitExceeded after 90 seconds
+    time_limit=120,  # Hard kill after 2 minutes
+    soft_time_limit=90,  # Raise SoftTimeLimitExceeded after 90 seconds
 )
 def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str) -> dict:
     """
@@ -263,26 +290,39 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
 
     config = _get_config()
 
+    # Initialize to None so the SoftTimeLimitExceeded handler can safely
+    # reference it even if the timeout fires before the real assignment.
+    exchange_conf = None
+
     # Load schedule config
     schedule = config.schedules.get(schedule_name)
     if schedule is None:
         log.warning("schedule_not_found")
-        append_execution({
-            "user_id": user_id, "schedule": schedule_name, "status": "skipped",
-            "error": "schedule not found in config",
-            "executed_at": datetime.now(timezone.utc).isoformat(),
-        })
+        append_execution(
+            {
+                "user_id": user_id,
+                "schedule": schedule_name,
+                "status": "skipped",
+                "error": "schedule not found in config",
+                "executed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
         return {"status": "skipped", "reason": "schedule not found in config"}
 
     # Load exchange config
     exchange_conf = config.exchanges.get(schedule.exchange)
     if exchange_conf is None:
         log.error("exchange_not_found", exchange=schedule.exchange)
-        append_execution({
-            "user_id": user_id, "schedule": schedule_name, "exchange": schedule.exchange,
-            "status": "failed", "error": f"exchange '{schedule.exchange}' not in config",
-            "executed_at": datetime.now(timezone.utc).isoformat(),
-        })
+        append_execution(
+            {
+                "user_id": user_id,
+                "schedule": schedule_name,
+                "exchange": schedule.exchange,
+                "status": "failed",
+                "error": f"exchange '{schedule.exchange}' not in config",
+                "executed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
         return {"status": "failed", "reason": f"exchange '{schedule.exchange}' not in config"}
 
     # Start date gate — skip if today is before the configured start date
@@ -313,9 +353,17 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     if _circuit_is_open(exchange_conf.exchange):
         r.delete(claim_key)
         log.warning("circuit_open_skip", exchange=exchange_conf.exchange)
-        _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
-                          status="skipped", error="circuit open — exchange unavailable")
-        BUY_TOTAL.labels(exchange=exchange_conf.exchange, frequency_type=_frequency_type(schedule), status="skipped").inc()
+        _record_execution(
+            user_id,
+            schedule_name,
+            exchange_conf.exchange,
+            schedule,
+            status="skipped",
+            error="circuit open — exchange unavailable",
+        )
+        BUY_TOTAL.labels(
+            exchange=exchange_conf.exchange, frequency_type=_frequency_type(schedule), status="skipped"
+        ).inc()
         return {"status": "skipped", "reason": f"circuit open for {exchange_conf.exchange}"}
 
     # Track whether we have entered the critical section (order submitted to exchange).
@@ -337,7 +385,9 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         if symbol_info is None:
             error_msg = f"Trading pair '{schedule.pair}' not available on {exchange.id}"
             log.error("pair_not_found", pair=schedule.pair, exchange=exchange.id)
-            _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg)
+            _record_execution(
+                user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg
+            )
             r.delete(claim_key)
             return {"status": "failed", "reason": error_msg}
 
@@ -345,7 +395,9 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         if min_cost and schedule.amount < min_cost:
             error_msg = f"Amount {schedule.amount} below {exchange.id} minimum {min_cost} for {schedule.pair}"
             log.warning("below_min_order", amount=schedule.amount, min_cost=min_cost, pair=schedule.pair)
-            _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg)
+            _record_execution(
+                user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg
+            )
             r.delete(claim_key)
             return {"status": "failed", "reason": error_msg}
 
@@ -353,7 +405,9 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         order_submitted = True
         with BUY_DURATION_SECONDS.labels(exchange=exchange_conf.exchange).time():
             order = place_market_buy(
-                exchange, schedule.pair, schedule.amount,
+                exchange,
+                schedule.pair,
+                schedule.amount,
                 max_slippage_percent=Settings().max_slippage_percent,
             )
         log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
@@ -364,7 +418,9 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         r.delete(claim_key)
 
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="success", order=order)
-        BUY_TOTAL.labels(exchange=exchange_conf.exchange, frequency_type=_frequency_type(schedule), status="success").inc()
+        BUY_TOTAL.labels(
+            exchange=exchange_conf.exchange, frequency_type=_frequency_type(schedule), status="success"
+        ).inc()
 
         return {"status": "success", "order_id": order.get("id")}
 
@@ -374,15 +430,21 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         _cb_record_failure(exchange_conf.exchange)
         r.delete(claim_key)
         if self.request.retries < self.max_retries:
-            countdown = min(300 * (2 ** self.request.retries), 600)
+            countdown = min(300 * (2**self.request.retries), 600)
             log.warning("rate_limit_retrying", error=str(exc), attempt=self.request.retries, countdown=countdown)
-            _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="retrying", error=str(exc))
+            _record_execution(
+                user_id, schedule_name, exchange_conf.exchange, schedule, status="retrying", error=str(exc)
+            )
             raise self.retry(exc=exc, countdown=countdown)
         else:
             log.error("rate_limit_max_retries", error=str(exc), attempts=self.request.retries + 1)
             _record_execution(
-                user_id, schedule_name, exchange_conf.exchange, schedule,
-                status="failed", error=f"Max retries exceeded (rate limited): {exc}",
+                user_id,
+                schedule_name,
+                exchange_conf.exchange,
+                schedule,
+                status="failed",
+                error=f"Max retries exceeded (rate limited): {exc}",
             )
             return {"status": "failed", "reason": f"max retries exceeded (rate limited): {exc}"}
 
@@ -393,13 +455,19 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         r.delete(claim_key)
         if self.request.retries < self.max_retries:
             log.warning("transient_error_retrying", error=str(exc), attempt=self.request.retries)
-            _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="retrying", error=str(exc))
+            _record_execution(
+                user_id, schedule_name, exchange_conf.exchange, schedule, status="retrying", error=str(exc)
+            )
             raise self.retry(exc=exc)
         else:
             log.error("max_retries_exceeded", error=str(exc), attempts=self.request.retries + 1)
             _record_execution(
-                user_id, schedule_name, exchange_conf.exchange, schedule,
-                status="failed", error=f"Max retries exceeded: {exc}",
+                user_id,
+                schedule_name,
+                exchange_conf.exchange,
+                schedule,
+                status="failed",
+                error=f"Max retries exceeded: {exc}",
             )
             return {"status": "failed", "reason": f"max retries exceeded: {exc}"}
 
@@ -413,8 +481,14 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         # Do not log str(exc) — some exchanges echo request headers in auth errors,
         # which may contain the API key.
         log.error("authentication_failed", exchange=exchange_conf.exchange)
-        _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
-                          status="failed", error="Authentication failed — check API keys")
+        _record_execution(
+            user_id,
+            schedule_name,
+            exchange_conf.exchange,
+            schedule,
+            status="failed",
+            error="Authentication failed — check API keys",
+        )
         r.delete(claim_key)
         return {"status": "failed", "reason": "authentication error — check API keys"}
 
@@ -425,29 +499,50 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         return {"status": "failed", "reason": str(exc)}
 
     except SoftTimeLimitExceeded:
-        log.error("task_soft_timeout", limit_seconds=90)
+        exchange_name = exchange_conf.exchange if exchange_conf else "unknown"
+        log.error("task_soft_timeout", limit_seconds=90, exchange=exchange_name)
         if order_submitted:
             # Order may have reached the exchange — keep claim to prevent a duplicate
             # buy if Beat somehow re-fires this slot. Claim TTL (1h) acts as the guard.
             # Missing this slot is preferable to buying twice.
-            _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
-                              status="failed", error="Task timed out after 90s (order may have been submitted)")
+            _record_execution(
+                user_id,
+                schedule_name,
+                exchange_name,
+                schedule,
+                status="failed",
+                error="Task timed out after 90s (order may have been submitted)",
+            )
             return {"status": "failed", "reason": "task timed out after order submission"}
         else:
             # Order was never sent — release claim and retry. The exchange/Redis was
             # slow during setup; the buy itself was never attempted.
             r.delete(claim_key)
             if self.request.retries < self.max_retries:
-                _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
-                                  status="retrying", error="Task timed out after 90s (before order submission)")
+                _record_execution(
+                    user_id,
+                    schedule_name,
+                    exchange_name,
+                    schedule,
+                    status="retrying",
+                    error="Task timed out after 90s (before order submission)",
+                )
                 raise self.retry(exc=SoftTimeLimitExceeded(), countdown=60)
-            _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule,
-                              status="failed", error="Task timed out after 90s (max retries reached)")
+            _record_execution(
+                user_id,
+                schedule_name,
+                exchange_name,
+                schedule,
+                status="failed",
+                error="Task timed out after 90s (max retries reached)",
+            )
             return {"status": "failed", "reason": "task timed out (max retries reached)"}
 
     except Exception as exc:
         log.exception("unexpected_error", error=str(exc))
-        _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=f"Unexpected: {exc}")
+        _record_execution(
+            user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=f"Unexpected: {exc}"
+        )
         r.delete(claim_key)
         if self.request.retries < self.max_retries:
             raise self.retry(exc=exc)
@@ -461,20 +556,22 @@ def _record_execution(user_id, schedule_name, exchange_name, schedule, status, e
     if fee_amount is not None and order and order.get("cost") and order["cost"] > 0:
         fee_percentage = round(fee_amount / order["cost"] * 100, 4)
 
-    append_execution({
-        "user_id": user_id,
-        "schedule": schedule_name,
-        "exchange": exchange_name,
-        "pair": schedule.pair,
-        "amount_fiat": schedule.amount,
-        "amount_crypto": order.get("filled") if order else None,
-        "price": order.get("average") if order else None,
-        "fee_amount": fee_amount,
-        "fee_percentage": fee_percentage,
-        "fee_currency": order.get("fee", {}).get("currency") if order else None,
-        "slippage_pct": order.get("slippage_pct") if order else None,
-        "status": status,
-        "error": error,
-        "order_id": order.get("id") if order else None,
-        "executed_at": datetime.now(timezone.utc).isoformat(),
-    })
+    append_execution(
+        {
+            "user_id": user_id,
+            "schedule": schedule_name,
+            "exchange": exchange_name,
+            "pair": schedule.pair,
+            "amount_fiat": schedule.amount,
+            "amount_crypto": order.get("filled") if order else None,
+            "price": order.get("average") if order else None,
+            "fee_amount": fee_amount,
+            "fee_percentage": fee_percentage,
+            "fee_currency": order.get("fee", {}).get("currency") if order else None,
+            "slippage_pct": order.get("slippage_pct") if order else None,
+            "status": status,
+            "error": error,
+            "order_id": order.get("id") if order else None,
+            "executed_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
