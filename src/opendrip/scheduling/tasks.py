@@ -308,39 +308,42 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     order_submitted = False
 
     try:
-        # Connect to exchange
-        exchange = create_exchange(
-            exchange_conf.exchange,
-            exchange_conf.api_key,
-            exchange_conf.api_secret,
-            passphrase=exchange_conf.passphrase,
-            sandbox=exchange_conf.sandbox,
-        )
-
-        # Validate minimum order size
-        symbol_info = exchange.markets.get(schedule.pair)
-        if symbol_info is None:
-            error_msg = f"Trading pair '{schedule.pair}' not available on {exchange.id}"
-            log.error("pair_not_found", pair=schedule.pair, exchange=exchange.id)
-            _record_execution(
-                user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg
-            )
-            r.delete(claim_key)
-            return {"status": "failed", "reason": error_msg}
-
-        min_cost = symbol_info.get("limits", {}).get("cost", {}).get("min")
-        if min_cost and schedule.amount < min_cost:
-            error_msg = f"Amount {schedule.amount} below {exchange.id} minimum {min_cost} for {schedule.pair}"
-            log.warning("below_min_order", amount=schedule.amount, min_cost=min_cost, pair=schedule.pair)
-            _record_execution(
-                user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg
-            )
-            r.delete(claim_key)
-            return {"status": "failed", "reason": error_msg}
-
-        # Place order — from this point the order may reach the exchange.
-        order_submitted = True
+        # Time the entire critical section: exchange creation + validation + order.
+        # This includes the cost of _get_markets() on cache miss, which can add
+        # seconds and is important to capture in the metric.
         with BUY_DURATION_SECONDS.labels(exchange=exchange_conf.exchange).time():
+            # Connect to exchange
+            exchange = create_exchange(
+                exchange_conf.exchange,
+                exchange_conf.api_key,
+                exchange_conf.api_secret,
+                passphrase=exchange_conf.passphrase,
+                sandbox=exchange_conf.sandbox,
+            )
+
+            # Validate minimum order size
+            symbol_info = exchange.markets.get(schedule.pair)
+            if symbol_info is None:
+                error_msg = f"Trading pair '{schedule.pair}' not available on {exchange.id}"
+                log.error("pair_not_found", pair=schedule.pair, exchange=exchange.id)
+                _record_execution(
+                    user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg
+                )
+                r.delete(claim_key)
+                return {"status": "failed", "reason": error_msg}
+
+            min_cost = symbol_info.get("limits", {}).get("cost", {}).get("min")
+            if min_cost and schedule.amount < min_cost:
+                error_msg = f"Amount {schedule.amount} below {exchange.id} minimum {min_cost} for {schedule.pair}"
+                log.warning("below_min_order", amount=schedule.amount, min_cost=min_cost, pair=schedule.pair)
+                _record_execution(
+                    user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=error_msg
+                )
+                r.delete(claim_key)
+                return {"status": "failed", "reason": error_msg}
+
+            # Place order — from this point the order may reach the exchange.
+            order_submitted = True
             order = place_market_buy(
                 exchange,
                 schedule.pair,
