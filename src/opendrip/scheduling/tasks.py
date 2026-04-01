@@ -310,31 +310,37 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     schedule = config.schedules.get(schedule_name)
     if schedule is None:
         log.warning("schedule_not_found")
-        append_execution(
-            {
-                "user_id": user_id,
-                "schedule": schedule_name,
-                "status": "skipped",
-                "error": "schedule not found in config",
-                "executed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
+        try:
+            append_execution(
+                {
+                    "user_id": user_id,
+                    "schedule": schedule_name,
+                    "status": "skipped",
+                    "error": "schedule not found in config",
+                    "executed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+        except Exception:
+            logger.exception("record_execution_failed", schedule=schedule_name, status="skipped")
         return {"status": "skipped", "reason": "schedule not found in config"}
 
     # Load exchange config
     exchange_conf = config.exchanges.get(schedule.exchange)
     if exchange_conf is None:
         log.error("exchange_not_found", exchange=schedule.exchange)
-        append_execution(
-            {
-                "user_id": user_id,
-                "schedule": schedule_name,
-                "exchange": schedule.exchange,
-                "status": "failed",
-                "error": f"exchange '{schedule.exchange}' not in config",
-                "executed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
+        try:
+            append_execution(
+                {
+                    "user_id": user_id,
+                    "schedule": schedule_name,
+                    "exchange": schedule.exchange,
+                    "status": "failed",
+                    "error": f"exchange '{schedule.exchange}' not in config",
+                    "executed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+        except Exception:
+            logger.exception("record_execution_failed", schedule=schedule_name, status="failed")
         return {"status": "failed", "reason": f"exchange '{schedule.exchange}' not in config"}
 
     # Start date gate — skip if today is before the configured start date
@@ -562,28 +568,35 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
 
 
 def _record_execution(user_id, schedule_name, exchange_name, schedule, status, error=None, order=None):
-    """Append execution record to history.jsonl."""
-    fee_amount = order.get("fee", {}).get("cost") if order else None
-    fee_percentage = None
-    if fee_amount is not None and order and order.get("cost") and order["cost"] > 0:
-        fee_percentage = round(fee_amount / order["cost"] * 100, 4)
+    """Append execution record to history.jsonl.
 
-    append_execution(
-        {
-            "user_id": user_id,
-            "schedule": schedule_name,
-            "exchange": exchange_name,
-            "pair": schedule.pair,
-            "amount_fiat": schedule.amount,
-            "amount_crypto": order.get("filled") if order else None,
-            "price": order.get("average") if order else None,
-            "fee_amount": fee_amount,
-            "fee_percentage": fee_percentage,
-            "fee_currency": order.get("fee", {}).get("currency") if order else None,
-            "slippage_pct": order.get("slippage_pct") if order else None,
-            "status": status,
-            "error": error,
-            "order_id": order.get("id") if order else None,
-            "executed_at": datetime.now(timezone.utc).isoformat(),
-        }
-    )
+    All exceptions are caught and logged — a history write failure must never
+    crash the task or prevent the buy result from being returned.
+    """
+    try:
+        fee_amount = order.get("fee", {}).get("cost") if order else None
+        fee_percentage = None
+        if fee_amount is not None and order and order.get("cost") and order["cost"] > 0:
+            fee_percentage = round(fee_amount / order["cost"] * 100, 4)
+
+        append_execution(
+            {
+                "user_id": user_id,
+                "schedule": schedule_name,
+                "exchange": exchange_name,
+                "pair": schedule.pair,
+                "amount_fiat": schedule.amount,
+                "amount_crypto": order.get("filled") if order else None,
+                "price": order.get("average") if order else None,
+                "fee_amount": fee_amount,
+                "fee_percentage": fee_percentage,
+                "fee_currency": order.get("fee", {}).get("currency") if order else None,
+                "slippage_pct": order.get("slippage_pct") if order else None,
+                "status": status,
+                "error": error,
+                "order_id": order.get("id") if order else None,
+                "executed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    except Exception:
+        logger.exception("record_execution_failed", schedule=schedule_name, status=status)
