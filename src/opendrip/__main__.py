@@ -7,6 +7,7 @@ Usage:
     python -m opendrip worker   # Starts Celery Worker (executes buy tasks)
 """
 
+import signal
 import sys
 
 import sentry_sdk
@@ -89,10 +90,25 @@ def _start_beat():
         start_health_server(settings.health_check_port)
 
     # Start Celery Beat in-process so beat_schedule set above is used
-    celery_app.Beat(
+    beat = celery_app.Beat(
         loglevel=settings.log_level.lower(),
         schedule="/data/celerybeat-schedule",
-    ).run()
+    )
+
+    # Graceful shutdown: save beat schedule state on SIGTERM so Docker
+    # stop/restart doesn't lose track of the last tick times.
+    def _save_schedule(signum, frame):
+        log.info("beat_shutting_down", signal=signum)
+        try:
+            beat.sync()
+        except Exception:
+            pass  # Best-effort; corruption is recoverable on next start
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _save_schedule)
+    signal.signal(signal.SIGINT, _save_schedule)
+
+    beat.run()
 
 
 if __name__ == "__main__":
