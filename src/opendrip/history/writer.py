@@ -5,10 +5,9 @@ from pathlib import Path
 
 import structlog
 
-from opendrip.config.settings import Settings
+from opendrip.config.settings import settings
 
 logger = structlog.get_logger()
-settings = Settings()
 
 
 def append_execution(record: dict) -> None:

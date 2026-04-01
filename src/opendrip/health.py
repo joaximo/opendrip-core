@@ -5,7 +5,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import redis
 import structlog
 
-from opendrip.config.settings import Settings
+from opendrip.config.settings import settings
 
 logger = structlog.get_logger()
 
@@ -32,7 +32,6 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def _handle_healthz(self):
-        settings = Settings()
         checks = {}
         healthy = True
 

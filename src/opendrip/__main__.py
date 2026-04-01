@@ -6,17 +6,17 @@ Usage:
     python -m opendrip beat     # Starts Celery Beat (reads config.yaml, schedules tasks)
     python -m opendrip worker   # Starts Celery Worker (executes buy tasks)
 """
+
 import sys
 
 import sentry_sdk
 
-from opendrip.config.settings import Settings
+from opendrip.config.settings import settings
 from opendrip.logging import setup_logging
 
 
 def main():
     setup_logging()
-    settings = Settings()
 
     if settings.sentry_dsn:
         sentry_sdk.init(dsn=settings.sentry_dsn, traces_sample_rate=0.1)
@@ -29,17 +29,24 @@ def main():
 
         case "worker":
             import os
-            queues = _derive_queues(settings)
+
+            queues = _derive_queues()
             # Accept --queues override from CLI
             if "--queues" in sys.argv:
                 idx = sys.argv.index("--queues")
                 if idx + 1 < len(sys.argv):
                     queues = sys.argv[idx + 1]
             cmd = [
-                "celery", "-A", "opendrip.scheduling.app", "worker",
-                "--loglevel", settings.log_level.lower(),
-                "--concurrency", str(settings.worker_concurrency),
-                "-Q", queues,
+                "celery",
+                "-A",
+                "opendrip.scheduling.app",
+                "worker",
+                "--loglevel",
+                settings.log_level.lower(),
+                "--concurrency",
+                str(settings.worker_concurrency),
+                "-Q",
+                queues,
             ]
             os.execvp("celery", cmd)
 
@@ -54,9 +61,10 @@ def main():
             print("  docker compose up -d")
 
 
-def _derive_queues(settings: Settings) -> str:
+def _derive_queues() -> str:
     """Build comma-separated queue list from config: dispatcher + buys.<exchange>."""
     from opendrip.config.yaml_config import load_config
+
     config = load_config(settings.config_path)
     exchange_names = sorted({ec.exchange for ec in config.exchanges.values()})
     buy_queues = [f"buys.{name}" for name in exchange_names]
@@ -69,15 +77,15 @@ def _start_beat():
     from opendrip.scheduling.beat import BEAT_SCHEDULE
 
     import structlog
+
     log = structlog.get_logger()
 
     celery_app.conf.beat_schedule = BEAT_SCHEDULE
     log.info("beat_started", schedule=list(BEAT_SCHEDULE.keys()))
 
-    settings = Settings()
-
     if settings.health_check_enabled:
         from opendrip.health import start_health_server
+
         start_health_server(settings.health_check_port)
 
     # Start Celery Beat in-process so beat_schedule set above is used

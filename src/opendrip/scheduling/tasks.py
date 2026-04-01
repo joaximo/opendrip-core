@@ -8,7 +8,7 @@ from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
 
 from opendrip.config.yaml_config import load_config
-from opendrip.config.settings import Settings
+from opendrip.config.settings import settings
 from opendrip.crypto.exchange import create_exchange
 from opendrip.crypto.order import place_market_buy
 from opendrip.history.writer import append_execution
@@ -39,7 +39,7 @@ def _get_redis() -> redis.Redis:
     if _redis is None:
         with _redis_lock:
             if _redis is None:
-                _redis = redis.Redis.from_url(Settings().redis_url, decode_responses=True)
+                _redis = redis.Redis.from_url(settings.redis_url, decode_responses=True)
     return _redis
 
 
@@ -155,7 +155,7 @@ def dispatch_schedules(self: Task) -> dict:
         if drift < -30:
             now = datetime.now(timezone.utc)
 
-    user_id = Settings().user_id
+    user_id = settings.user_id
     dispatched = []
 
     # Distributed dispatch lock: prevent overlapping ticks from enqueuing
@@ -345,7 +345,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 exchange,
                 schedule.pair,
                 schedule.amount,
-                max_slippage_percent=Settings().max_slippage_percent,
+                max_slippage_percent=settings.max_slippage_percent,
             )
         log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
         _cb_record_success(exchange_conf.exchange)

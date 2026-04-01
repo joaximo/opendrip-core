@@ -6,7 +6,7 @@ import ccxt
 import redis as redis_lib
 import structlog
 
-from opendrip.config.settings import Settings
+from opendrip.config.settings import settings
 
 logger = structlog.get_logger()
 
@@ -31,7 +31,7 @@ def _get_redis() -> redis_lib.Redis:
     if _redis_client is None:
         with _redis_lock:
             if _redis_client is None:
-                _redis_client = redis_lib.Redis.from_url(Settings().redis_url, decode_responses=True)
+                _redis_client = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
     return _redis_client
 
 

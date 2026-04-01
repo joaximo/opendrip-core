@@ -28,11 +28,7 @@ def should_fire(schedule: ScheduleConfig, now: datetime, buy_time: str) -> bool:
 
     # Mode: specific days of the week
     if schedule.days_of_week is not None:
-        return (
-            now.hour == buy_hour
-            and now.minute == buy_minute
-            and now.weekday() in schedule.days_of_week
-        )
+        return now.hour == buy_hour and now.minute == buy_minute and now.weekday() in schedule.days_of_week
 
     # Mode: interval-based (every N units)
     ref = schedule.start_date or _DEFAULT_REF
@@ -40,22 +36,15 @@ def should_fire(schedule: ScheduleConfig, now: datetime, buy_time: str) -> bool:
     match schedule.unit:
         case "hours":
             # Count elapsed hours from a fixed reference point aligned to buy_hour.
-            # The naive (now.hour - buy_hour) % every formula breaks for values of
-            # every that don't divide 24: Python modulo wraps hours 0-23 instead of
-            # counting continuously across days, giving wrong results for e.g. every=5.
+            # Use integer arithmetic to avoid floating-point precision issues with
+            # total_seconds() over multi-year intervals.
             ref_dt = datetime(ref.year, ref.month, ref.day, buy_hour, 0, tzinfo=now.tzinfo)
-            elapsed_hours = int((now - ref_dt).total_seconds() // 3600)
-            return (
-                now.minute == buy_minute
-                and elapsed_hours % schedule.every == 0
-            )
+            delta = now - ref_dt
+            elapsed_hours = delta.days * 24 + delta.seconds // 3600
+            return now.minute == buy_minute and elapsed_hours % schedule.every == 0
 
         case "days":
-            return (
-                now.hour == buy_hour
-                and now.minute == buy_minute
-                and (now.date() - ref).days % schedule.every == 0
-            )
+            return now.hour == buy_hour and now.minute == buy_minute and (now.date() - ref).days % schedule.every == 0
 
         case "weeks":
             # Anchor the week count to the first occurrence of day_of_week on or
@@ -77,9 +66,7 @@ def should_fire(schedule: ScheduleConfig, now: datetime, buy_time: str) -> bool:
                 now.hour == buy_hour
                 and now.minute == buy_minute
                 and now.day == schedule.day_of_month
-                and (
-                    (now.year - ref.year) * 12 + (now.month - ref.month)
-                ) % schedule.every == 0
+                and ((now.year - ref.year) * 12 + (now.month - ref.month)) % schedule.every == 0
             )
 
         case _:
