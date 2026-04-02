@@ -37,6 +37,40 @@ _redis_lock = threading.Lock()
 
 DLQ_QUEUE = "buys.dlq"
 
+# Slot-based idempotency constants
+SLOT_CLAIM_TTL = 3600  # seconds — claim lock lives up to 1 hour (covers retries)
+CIRCUIT_TIMEOUT = 300  # seconds — circuit breaker stays open for 5 minutes
+CIRCUIT_THRESHOLD = 5  # consecutive failures to trip the circuit
+HALF_OPEN_TTL = 60  # seconds — probe lock in half-open state
+
+
+def _slot_keys(user_id: str, schedule_name: str, scheduled_at: str, is_sub_daily: bool) -> tuple[str, str]:
+    """Return (claim_key, done_key) for the given schedule slot.
+
+    claim_key is a short-lived lock (one worker at a time).
+    done_key is set on success and lives until the next slot — the permanent dedup guard.
+    """
+    if is_sub_daily:
+        # Hour granularity: "2026-03-26T14"
+        time_slot = scheduled_at[:13]
+    else:
+        # Day granularity: "2026-03-26"
+        time_slot = scheduled_at[:10]
+    claim_key = f"slot:{user_id}:{schedule_name}:{time_slot}:claim"
+    done_key = f"slot:{user_id}:{schedule_name}:{time_slot}:done"
+    return claim_key, done_key
+
+
+def _slot_done_ttl(schedule) -> int:
+    """Return the TTL (seconds) for the done_key based on schedule type."""
+    if schedule.is_sub_daily:
+        return min(schedule.every * 3600, 86400)
+    if schedule.unit == "weeks":
+        return schedule.every * 7 * 86400
+    if schedule.unit == "months":
+        return schedule.every * 30 * 86400
+    return 86400  # days, days_of_week: 24 hours
+
 
 def _send_to_dlq(task: Task, error: str, reason: str) -> None:
     """Publish a failed task's payload to the dead-letter queue for admin review.
@@ -220,11 +254,13 @@ def dispatch_schedules(self: Task) -> dict:
     # for this tick; fall back to now() only when called outside of Beat.
     now = self.request.eta or datetime.now(timezone.utc)
 
-    # If eta is stale (>30s in the past), fall back to wall clock to avoid
+    # If eta is stale (>60s in the past), fall back to wall clock to avoid
     # evaluating schedules against a minute that has already passed.
+    # 60s is more lenient than Beat's 60s interval, giving room for
+    # worker queue delays while still catching minute-granularity schedules.
     if self.request.eta is not None:
         drift = (now - datetime.now(timezone.utc)).total_seconds()
-        if drift < -30:
+        if drift < -60:
             now = datetime.now(timezone.utc)
 
     user_id = settings.user_id
@@ -414,14 +450,17 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 r.delete(claim_key)
                 return {"status": "failed", "reason": error_msg}
 
-            # Place order — from this point the order may reach the exchange.
-            order_submitted = True
+            # Place order.
             order = place_market_buy(
                 exchange,
                 schedule.pair,
                 schedule.amount,
                 max_slippage_percent=settings.max_slippage_percent,
             )
+            # The order has been placed — from this point the order may
+            # have reached the exchange. If a post-placement error occurs,
+            # keep the claim key to prevent duplicate buys on retry.
+            order_submitted = True
         log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
         _cb_record_success(exchange_conf.exchange)
 
