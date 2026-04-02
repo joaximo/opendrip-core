@@ -26,6 +26,7 @@ logger = structlog.get_logger()
 
 import threading
 import json
+import yaml
 
 # Config is loaded once per worker process and reloaded when file changes.
 # Lock guards the reload check against concurrent access (future thread-based workers).
@@ -143,7 +144,16 @@ def _get_config():
 
     with _config_lock:
         if _config is None or current_mtime != _config_mtime:
-            _config = load_config(str(config_path))
+            old_buy_time = _config.buy_time if _config else None
+            new_config = load_config(str(config_path))
+            # If buy_time wasn't explicitly set in YAML and we had an old value,
+            # preserve it so auto-assigned buy_time doesn't change on every reload.
+            if old_buy_time is not None:
+                with open(config_path) as f:
+                    raw = yaml.safe_load(f)
+                if raw.get("buy_time") is None:
+                    new_config.buy_time = old_buy_time
+            _config = new_config
             _config_mtime = current_mtime
             logger.info("config_loaded", path=str(config_path), mtime=current_mtime)
     return _config
