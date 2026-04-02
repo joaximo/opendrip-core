@@ -7,6 +7,7 @@ import redis as redis_lib
 import structlog
 
 from opendrip.config.settings import settings
+from opendrip.crypto.credentials import decrypt
 
 logger = structlog.get_logger()
 
@@ -129,6 +130,9 @@ def create_exchange(
     Each call returns a fresh authenticated instance — credentials are never
     stored beyond the task that calls this function.
 
+    Credentials are decrypted if CREDENTIALS_MASTER_KEY is set (SaaS mode).
+    In self-hosted mode (no master key) they pass through unchanged.
+
     Markets are injected after construction, which is the standard ccxt pattern
     (load_markets() also sets exchange.markets post-construction). The exchange
     instance is not returned or used until markets are fully populated.
@@ -138,12 +142,12 @@ def create_exchange(
         raise ValueError(f"Exchange '{exchange_name}' is not supported by ccxt")
 
     config = {
-        "apiKey": api_key,
-        "secret": api_secret,
+        "apiKey": decrypt(api_key),
+        "secret": decrypt(api_secret),
         "enableRateLimit": True,
     }
     if passphrase is not None:
-        config["password"] = passphrase
+        config["password"] = decrypt(passphrase)
 
     exchange = exchange_class(config)
 

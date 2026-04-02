@@ -30,6 +30,9 @@ dependencies = [
     "structlog>=25.0.0,<26.0",
     "sentry-sdk[celery]>=2.56.0,<3.0",
     "prometheus_client>=0.22.0,<1.0",
+
+    # Credential encryption (SaaS mode)
+    "cryptography>=42.0.0,<46.0",
 ]
 
 [project.optional-dependencies]
