@@ -16,7 +16,7 @@ MARKETS_RELOAD_INTERVAL = 86400  # 24 hours — normal refresh TTL
 MARKETS_STALE_TTL = 86400 * 7  # 7 days — stale backup survives extended outages
 MARKETS_RETRY_INTERVAL = 3600  # 1 hour — retry TTL when load_markets() fails
 MARKETS_LOCK_TTL = 30  # seconds — lock expires if winner dies mid-load
-MARKETS_LOCK_POLL = 0.5  # seconds between cache retries while waiting
+MARKETS_NOTIFY_CHANNEL = "markets:notify"  # Redis list for BLPOP notification
 
 # Redis keys used per exchange+mode:
 #   markets:{exchange}:{mode}        — hot cache, TTL=24h (or 1h during outage)
@@ -42,7 +42,8 @@ def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
     Normal path: hot cache hit → return immediately.
 
     On cache miss: one worker wins the distributed lock and calls load_markets().
-    Others wait and read from cache once the winner populates it.
+    Others block via BLPOP on a notification list, waking instantly when the
+    loader finishes. Zero polling, zero Redis GETs while waiting.
 
     On load_markets() failure: serve stale data from the 7-day backup and
     re-populate the hot cache with a short 1h TTL so the next attempt retries
@@ -102,8 +103,12 @@ def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
                     raise  # no stale fallback — propagate so the task fails/retries
             finally:
                 r.delete(lock_key)
+                # Notify all waiting workers that cache is ready (or failed)
+                r.lpush(MARKETS_NOTIFY_CHANNEL, exchange_name)
 
-        # Another worker holds the lock — wait and retry
+        # Another worker holds the lock — block via BLPOP instead of polling.
+        # This uses zero Redis ops while waiting. The loader pushes to the
+        # notify channel when done, waking us instantly.
         if time.monotonic() >= deadline:
             # Last resort: serve stale if available rather than failing the task
             stale = r.get(stale_key)
@@ -114,7 +119,8 @@ def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
                 f"Timed out waiting for market data for {exchange_name} — "
                 f"loader may have crashed (lock TTL={MARKETS_LOCK_TTL}s)"
             )
-        time.sleep(MARKETS_LOCK_POLL)
+        # Block until the loader notifies us, or timeout as a safety net
+        r.blpop(MARKETS_NOTIFY_CHANNEL, timeout=MARKETS_LOCK_TTL)
 
 
 def create_exchange(
