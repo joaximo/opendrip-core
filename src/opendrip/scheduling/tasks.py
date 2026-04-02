@@ -330,8 +330,9 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     config = _get_config()
 
     # Initialize to None so the SoftTimeLimitExceeded handler can safely
-    # reference it even if the timeout fires before the real assignment.
+    # reference them even if the timeout fires before the real assignment.
     exchange_conf = None
+    schedule = None
 
     # Load schedule config
     schedule = config.schedules.get(schedule_name)
@@ -630,8 +631,8 @@ def _record_execution(
                 "user_id": user_id,
                 "schedule": schedule_name,
                 "exchange": exchange_name,
-                "pair": schedule.pair,
-                "amount_fiat": schedule.amount,
+                "pair": schedule.pair if schedule else None,
+                "amount_fiat": schedule.amount if schedule else None,
                 "amount_crypto": order.get("filled") if order else None,
                 "price": order.get("average") if order else None,
                 "fee_amount": fee_amount,
