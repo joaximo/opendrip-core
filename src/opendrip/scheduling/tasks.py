@@ -43,6 +43,39 @@ def _get_redis() -> redis.Redis:
     return _redis
 
 
+def _get_config():
+    """Load config from YAML, caching in-process and reloading when the file changes.
+
+    In self-hosted mode the file is read from disk with mtime-based invalidation.
+    In SaaS mode this will be replaced by a DB query with TTL cache.
+    """
+    global _config, _config_mtime
+    from pathlib import Path
+
+    if not settings.config_hot_reload:
+        # Docker / read-only config: load once, never check mtime
+        with _config_lock:
+            if _config is None:
+                config_path = Path(settings.config_path)
+                _config = load_config(str(config_path))
+                _config_mtime = None
+                logger.info("config_loaded", path=str(config_path))
+        return _config
+
+    config_path = Path(settings.config_path)
+    try:
+        current_mtime = config_path.stat().st_mtime
+    except FileNotFoundError:
+        current_mtime = None
+
+    with _config_lock:
+        if _config is None or current_mtime != _config_mtime:
+            _config = load_config(str(config_path))
+            _config_mtime = current_mtime
+            logger.info("config_loaded", path=str(config_path), mtime=current_mtime)
+    return _config
+
+
 def _circuit_is_open(exchange_name: str) -> bool:
     """Return True if this task should fast-fail (circuit OPEN or HALF-OPEN non-probe).
 
