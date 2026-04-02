@@ -10,24 +10,24 @@ _log = structlog.get_logger()
 class ExchangeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    exchange: str                       # ccxt exchange ID (e.g., "binance")
+    exchange: str  # ccxt exchange ID (e.g., "binance")
     api_key: str
     api_secret: str
-    passphrase: str | None = None       # Required by some exchanges (e.g., KuCoin, Coinbase)
+    passphrase: str | None = None  # Required by some exchanges (e.g., KuCoin, Coinbase)
     sandbox: bool = False
 
 
 class ScheduleConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    exchange: str                       # References key in exchanges dict
-    pair: str                           # e.g., "BTC/USDT"
-    amount: float                       # Amount in quote currency
-    every: int | None = None            # Interval count (>= 1)
-    unit: str | None = None             # hours | days | weeks | months
+    exchange: str  # References key in exchanges dict
+    pair: str  # e.g., "BTC/USDT"
+    amount: float  # Amount in quote currency
+    every: int | None = None  # Interval count (>= 1)
+    unit: str | None = None  # hours | days | weeks | months
     days_of_week: list[int] | None = None  # e.g., [0, 2, 4] for Mon/Wed/Fri
-    day_of_week: int = 0                # For unit=weeks: 0=Monday, 6=Sunday
-    day_of_month: int = 1               # For unit=months: 1-31
-    start_date: date | None = None      # Reference date for interval math (YYYY-MM-DD)
+    day_of_week: int = 0  # For unit=weeks: 0=Monday, 6=Sunday
+    day_of_month: int = 1  # For unit=months: 1-31
+    start_date: date | None = None  # Reference date for interval math (YYYY-MM-DD)
 
     @field_validator("amount")
     @classmethod
@@ -77,8 +77,8 @@ class ScheduleConfig(BaseModel):
             raise ValueError("day_of_month must be between 1 and 31 (months without that day are skipped)")
         return v
 
-    @model_validator(mode='after')
-    def validate_schedule_mode(self) -> 'ScheduleConfig':
+    @model_validator(mode="after")
+    def validate_schedule_mode(self) -> "ScheduleConfig":
         """Enforce exactly one schedule mode: (every + unit) or days_of_week."""
         has_interval = self.every is not None or self.unit is not None
         has_days = self.days_of_week is not None
@@ -90,6 +90,10 @@ class ScheduleConfig(BaseModel):
         if has_interval:
             if self.every is None or self.unit is None:
                 raise ValueError("every and unit must both be set together")
+        if has_days and self.start_date is not None:
+            raise ValueError(
+                "start_date is not supported with days_of_week mode (days_of_week already specifies exact days)"
+            )
         return self
 
     @property
@@ -100,7 +104,7 @@ class ScheduleConfig(BaseModel):
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    buy_time: str | None = None         # Global buy time (HH:MM). Auto-assigned if omitted.
+    buy_time: str | None = None  # Global buy time (HH:MM). Auto-assigned if omitted.
     exchanges: dict[str, ExchangeConfig]
     schedules: dict[str, ScheduleConfig]
 
@@ -120,8 +124,8 @@ class AppConfig(BaseModel):
             raise ValueError("buy_time hour must be 0-23 and minute must be 0-59")
         return v
 
-    @model_validator(mode='after')
-    def assign_buy_time(self) -> 'AppConfig':
+    @model_validator(mode="after")
+    def assign_buy_time(self) -> "AppConfig":
         """Assign a random buy_time if not explicitly provided.
 
         Spreads users across the full 24-hour day to avoid thundering-herd
