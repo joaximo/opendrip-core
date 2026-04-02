@@ -18,12 +18,14 @@ from opendrip.metrics import (
     DISPATCH_TOTAL,
     DISPATCH_SCHEDULES_FIRED,
     CIRCUIT_BREAKER_STATE,
+    HISTORY_WRITE_FAILED,
 )
 from opendrip.scheduling.app import celery_app
 
 logger = structlog.get_logger()
 
 import threading
+import json
 
 # Config is loaded once per worker process and reloaded when file changes.
 # Lock guards the reload check against concurrent access (future thread-based workers).
@@ -33,13 +35,50 @@ _config_lock = threading.RLock()
 _redis = None
 _redis_lock = threading.Lock()
 
+DLQ_QUEUE = "buys.dlq"
+
+
+def _send_to_dlq(task: Task, error: str, reason: str) -> None:
+    """Publish a failed task's payload to the dead-letter queue for admin review.
+
+    The DLQ message contains enough context to understand what failed and
+    potentially retry the buy manually. It is NOT re-consumed by workers
+    automatically — it requires an admin tool or manual intervention.
+    """
+    try:
+        r = _get_redis()
+        payload = json.dumps(
+            {
+                "task_id": task.request.id,
+                "user_id": task.request.args[0] if task.request.args else None,
+                "schedule": task.request.args[1] if task.request.args else None,
+                "scheduled_at": task.request.args[2] if len(task.request.args) > 2 else None,
+                "error": error,
+                "reason": reason,
+                "retries": task.request.retries,
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            },
+            default=str,
+        )
+        r.lpush(DLQ_QUEUE, payload)
+        logger.info("sent_to_dlq", task_id=task.request.id, error=reason)
+    except Exception:
+        logger.exception("dlq_publish_failed")
+
 
 def _get_redis() -> redis.Redis:
     global _redis
     if _redis is None:
         with _redis_lock:
             if _redis is None:
-                _redis = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+                max_conn = settings.redis_max_connections
+                if max_conn <= 0:
+                    max_conn = max(settings.worker_concurrency * 6, 24)
+                _redis = redis.Redis.from_url(
+                    settings.redis_url,
+                    decode_responses=True,
+                    max_connections=max_conn,
+                )
     return _redis
 
 
@@ -421,6 +460,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 status="failed",
                 error=f"Max retries exceeded (rate limited): {exc}",
             )
+            _send_to_dlq(self, str(exc), "rate_limit_max_retries")
             return {"status": "failed", "reason": f"max retries exceeded (rate limited): {exc}"}
 
     except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as exc:
@@ -446,6 +486,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 status="failed",
                 error=f"Max retries exceeded: {exc}",
             )
+            _send_to_dlq(self, str(exc), "transient_error_max_retries")
             return {"status": "failed", "reason": f"max retries exceeded: {exc}"}
 
     except ccxt.InsufficientFunds as exc:
@@ -514,6 +555,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 status="failed",
                 error="Task timed out after 90s (max retries reached)",
             )
+            _send_to_dlq(self, "SoftTimeLimitExceeded", "timeout_max_retries")
             return {"status": "failed", "reason": "task timed out (max retries reached)"}
 
     except Exception as exc:
@@ -525,6 +567,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             r.delete(claim_key)
         if self.request.retries < self.max_retries:
             raise self.retry(exc=exc)
+        _send_to_dlq(self, str(exc), "unexpected_error_max_retries")
         return {"status": "failed", "reason": str(exc)}
 
 
@@ -564,3 +607,4 @@ def _record_execution(
         )
     except Exception:
         logger.exception("record_execution_failed", schedule=schedule_name, status=status)
+        HISTORY_WRITE_FAILED.inc()

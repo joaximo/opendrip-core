@@ -63,13 +63,13 @@ def main():
 
 
 def _derive_queues() -> str:
-    """Build comma-separated queue list from config: dispatcher + buys.<exchange>."""
+    """Build comma-separated queue list from config: dispatcher + buys.<exchange> + DLQ."""
     from opendrip.config.yaml_config import load_config
 
     config = load_config(settings.config_path)
     exchange_names = sorted({ec.exchange for ec in config.exchanges.values()})
     buy_queues = [f"buys.{name}" for name in exchange_names]
-    return ",".join(["dispatcher"] + buy_queues)
+    return ",".join(["dispatcher", "buys.dlq"] + buy_queues)
 
 
 def _start_beat():

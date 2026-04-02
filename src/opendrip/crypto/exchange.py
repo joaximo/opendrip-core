@@ -32,7 +32,14 @@ def _get_redis() -> redis_lib.Redis:
     if _redis_client is None:
         with _redis_lock:
             if _redis_client is None:
-                _redis_client = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
+                max_conn = settings.redis_max_connections
+                if max_conn <= 0:
+                    max_conn = max(settings.worker_concurrency * 6, 24)
+                _redis_client = redis_lib.Redis.from_url(
+                    settings.redis_url,
+                    decode_responses=True,
+                    max_connections=max_conn,
+                )
     return _redis_client
 
 

@@ -16,9 +16,9 @@ BUY_TOTAL = Counter(
 
 BUY_DURATION_SECONDS = Histogram(
     "opendrip_buy_duration_seconds",
-    "Time spent executing a buy order (exchange call only)",
+    "Time spent executing a buy order (exchange creation + validation + order placement)",
     ["exchange"],
-    buckets=(0.5, 1, 2, 5, 10, 30, 60, 120, 300),
+    buckets=(0.1, 0.2, 0.3, 0.5, 1, 2, 5, 10, 30, 60, 120, 300),
 )
 
 DISPATCH_TOTAL = Counter(
@@ -36,4 +36,9 @@ CIRCUIT_BREAKER_STATE = Gauge(
     "opendrip_circuit_breaker_state",
     "Circuit breaker state: 0=closed, 1=open",
     ["exchange"],
+)
+
+HISTORY_WRITE_FAILED = Counter(
+    "opendrip_history_write_failed_total",
+    "Total history write failures (buy succeeded but audit trail was not recorded)",
 )

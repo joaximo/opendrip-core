@@ -13,6 +13,12 @@ logger = structlog.get_logger()
 _redis_clients: dict[str, redis.Redis] = {}
 _redis_lock = threading.Lock()
 
+# Cache health check results to avoid pinging Redis on every scrape.
+# Prometheus typically scrapes every 10-15s; a 5s cache halves Redis load.
+_HEALTH_CACHE_TTL = 5  # seconds
+_health_cache: dict = {"result": None, "timestamp": 0.0}
+_health_cache_lock = threading.Lock()
+
 # Simple rate limiter for /metrics — cache the last generated output
 # for METRICS_CACHE_TTL seconds to avoid repeated expensive generation.
 METRICS_CACHE_TTL = 10  # seconds
@@ -39,6 +45,16 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def _handle_healthz(self):
+        now = time.monotonic()
+        with _health_cache_lock:
+            if now - _health_cache["timestamp"] < _HEALTH_CACHE_TTL and _health_cache["result"] is not None:
+                status, body = _health_cache["result"]
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body.encode())
+                return
+
         checks = {}
         healthy = True
 
@@ -63,6 +79,11 @@ class HealthHandler(BaseHTTPRequestHandler):
 
         status = 200 if healthy else 503
         body = json.dumps({"status": "healthy" if healthy else "unhealthy", "checks": checks})
+
+        with _health_cache_lock:
+            _health_cache["result"] = (status, body)
+            _health_cache["timestamp"] = now
+
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()

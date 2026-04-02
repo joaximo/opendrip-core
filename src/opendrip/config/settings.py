@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     history_file: str = "/data/history.jsonl"
     worker_concurrency: int = 4
+    redis_max_connections: int = 0  # 0 = auto-calculate from worker_concurrency
     max_slippage_percent: float = 2.0
     health_check_port: int = 8080
     health_check_host: str = "127.0.0.1"

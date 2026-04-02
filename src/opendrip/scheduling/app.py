@@ -66,4 +66,6 @@ celery_app.conf.update(
     task_routes={
         "opendrip.scheduling.tasks.dispatch_schedules": {"queue": "dispatcher"},
     },
+    # Dead-letter queue — failed tasks after max retries are published to
+    # buys.dlq via Redis LPUSH (not Celery routing) for admin review.
 )
