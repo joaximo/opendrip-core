@@ -399,9 +399,11 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
 
     except ccxt.RateLimitExceeded as exc:
         # Exchange is actively throttling — back off aggressively (300s, 600s, 600s).
-        # Release claim so the retry attempt can re-acquire and proceed.
+        # If the order was already submitted, keep the claim to prevent a duplicate
+        # buy on retry. The order may have reached the exchange despite the rate limit.
         _cb_record_failure(exchange_conf.exchange)
-        r.delete(claim_key)
+        if not order_submitted:
+            r.delete(claim_key)
         if self.request.retries < self.max_retries:
             countdown = min(300 * (2**self.request.retries), 600)
             log.warning("rate_limit_retrying", error=str(exc), attempt=self.request.retries, countdown=countdown)
@@ -423,9 +425,11 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
 
     except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as exc:
         # Transient network/availability errors — shorter backoff (60s, 120s, 240s).
-        # Release claim so the retry attempt can re-acquire and proceed.
+        # If the order was already submitted, keep the claim to prevent a duplicate
+        # buy on retry. The order may have reached the exchange despite the error.
         _cb_record_failure(exchange_conf.exchange)
-        r.delete(claim_key)
+        if not order_submitted:
+            r.delete(claim_key)
         if self.request.retries < self.max_retries:
             log.warning("transient_error_retrying", error=str(exc), attempt=self.request.retries)
             _record_execution(
@@ -468,7 +472,8 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     except (ccxt.ExchangeError, ccxt.BaseError) as exc:
         log.error("exchange_error", error=str(exc))
         _record_execution(user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=str(exc))
-        r.delete(claim_key)
+        if not order_submitted:
+            r.delete(claim_key)
         return {"status": "failed", "reason": str(exc)}
 
     except SoftTimeLimitExceeded:
@@ -516,7 +521,8 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         _record_execution(
             user_id, schedule_name, exchange_conf.exchange, schedule, status="failed", error=f"Unexpected: {exc}"
         )
-        r.delete(claim_key)
+        if not order_submitted:
+            r.delete(claim_key)
         if self.request.retries < self.max_retries:
             raise self.retry(exc=exc)
         return {"status": "failed", "reason": str(exc)}
