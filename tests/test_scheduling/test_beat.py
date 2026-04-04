@@ -10,7 +10,7 @@ BUY_TIME = "09:30"
 
 
 def _schedule(**kwargs) -> ScheduleConfig:
-    defaults = dict(exchange="x", pair="BTC/USDT", amount=50.0)
+    defaults = dict(exchange_id="binance", pair="BTC/USDT", amount=50.0)
     defaults.update(kwargs)
     return ScheduleConfig(**defaults)
 

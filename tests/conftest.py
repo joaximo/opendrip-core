@@ -6,24 +6,14 @@ from unittest.mock import MagicMock
 def sample_config():
     """A valid config dict for testing."""
     return {
+        "uuid": "default",
         "buy_time": "09:00",
-        "exchanges": {
-            "test-binance": {
-                "exchange": "binance",
-                "api_key": "test-key",
-                "api_secret": "test-secret",
-                "sandbox": True,
-            }
-        },
-        "schedules": {
-            "test-btc": {
-                "exchange": "test-binance",
-                "pair": "BTC/USDT",
-                "amount": 50.0,
-                "every": 1,
-                "unit": "days",
-            }
-        },
+        "exchanges": [
+            {"id": "binance", "api_key": "test-key", "api_secret": "test-secret"}
+        ],
+        "schedules": [
+            {"exchange_id": "binance", "pair": "BTC/USDT", "amount": 50.0, "every": 1, "unit": "days"}
+        ],
     }
 
 

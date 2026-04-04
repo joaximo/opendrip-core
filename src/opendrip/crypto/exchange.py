@@ -43,7 +43,7 @@ def _get_redis() -> redis_lib.Redis:
     return _redis_client
 
 
-def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
+def _get_markets(exchange_name: str, exchange_class) -> dict:
     """Return cached market data for this exchange, refreshing every 24h.
 
     Normal path: hot cache hit → return immediately.
@@ -61,10 +61,9 @@ def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
     On lock timeout: fall back to stale data if available, otherwise raise.
     """
     r = _get_redis()
-    mode = "sandbox" if sandbox else "live"
-    cache_key = f"markets:{exchange_name}:{mode}"
-    stale_key = f"markets:stale:{exchange_name}:{mode}"
-    lock_key = f"markets:lock:{exchange_name}:{mode}"
+    cache_key = f"markets:{exchange_name}"
+    stale_key = f"markets:stale:{exchange_name}"
+    lock_key = f"markets:lock:{exchange_name}"
 
     deadline = time.monotonic() + MARKETS_LOCK_TTL
 
@@ -83,16 +82,14 @@ def _get_markets(exchange_name: str, exchange_class, sandbox: bool) -> dict:
                     return json.loads(cached)
 
                 try:
-                    logger.info("loading_markets", exchange=exchange_name, sandbox=sandbox)
+                    logger.info("loading_markets", exchange=exchange_name)
                     temp = exchange_class({"enableRateLimit": True})
-                    if sandbox:
-                        temp.set_sandbox_mode(True)
                     markets = temp.load_markets()
                     serialized = json.dumps(markets, default=str)
                     # Hot cache (24h) + stale backup (7 days)
                     r.setex(cache_key, MARKETS_RELOAD_INTERVAL, serialized)
                     r.setex(stale_key, MARKETS_STALE_TTL, serialized)
-                    logger.info("markets_loaded", exchange=exchange_name, sandbox=sandbox, pairs=len(markets))
+                    logger.info("markets_loaded", exchange=exchange_name, pairs=len(markets))
                     return markets
 
                 except Exception as load_exc:
@@ -135,7 +132,6 @@ def create_exchange(
     api_key: str,
     api_secret: str,
     passphrase: str | None = None,
-    sandbox: bool = False,
 ) -> ccxt.Exchange:
     """Create a ccxt exchange instance with injected cached market data.
 
@@ -164,14 +160,11 @@ def create_exchange(
 
     exchange = exchange_class(config)
 
-    if sandbox:
-        exchange.set_sandbox_mode(True)
-
     # Inject cached market data — no load_markets() network call on the
     # authenticated instance. The cache is warmed by a credential-free temp
     # instance inside _get_markets(). This is the standard ccxt pattern:
     # load_markets() also sets exchange.markets after construction.
-    markets = _get_markets(exchange_name, exchange_class, sandbox)
+    markets = _get_markets(exchange_name, exchange_class)
     exchange.markets = markets
 
     return exchange

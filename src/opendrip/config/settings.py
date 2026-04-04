@@ -17,8 +17,8 @@ class Settings(BaseSettings):
     health_check_host: str = "127.0.0.1"
     health_check_enabled: bool = True
     user_id: str = "default"
-    config_path: str = "config.yaml"
-    config_hot_reload: bool = True  # Set False in Docker (config.yaml is :ro)
+    config_path: str = "config.json"
+    config_hot_reload: bool = True  # Set False in Docker (config.json is :ro)
 
     @field_validator("redis_broker_url", mode="after")
     @classmethod

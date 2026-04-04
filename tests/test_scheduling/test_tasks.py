@@ -7,27 +7,16 @@ import pytest
 from opendrip.config.models import AppConfig, ExchangeConfig, ScheduleConfig
 
 
+SCHEDULE_KEY = "binance:BTC-USDT:1:days"
+
+
 @pytest.fixture
 def app_config():
     return AppConfig(
+        uuid="default",
         buy_time="09:00",
-        exchanges={
-            "test-binance": ExchangeConfig(
-                exchange="binance",
-                api_key="key",
-                api_secret="secret",
-                sandbox=True,
-            )
-        },
-        schedules={
-            "test-btc": ScheduleConfig(
-                exchange="test-binance",
-                pair="BTC/USDT",
-                amount=50.0,
-                every=1,
-                unit="days",
-            )
-        },
+        exchanges=[ExchangeConfig(id="binance", api_key="key", api_secret="secret")],
+        schedules=[ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="days")],
     )
 
 
@@ -72,7 +61,7 @@ def test_execute_buy_success(
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "success"
     assert result["order_id"] == "order-123"
@@ -103,7 +92,7 @@ def test_execute_buy_auth_error(mock_append, mock_buy, mock_create, mock_config,
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "failed"
     assert "authentication" in result["reason"]
@@ -114,31 +103,16 @@ def test_execute_buy_auth_error(mock_append, mock_buy, mock_create, mock_config,
 def test_execute_buy_before_start_date(mock_config):
     """Schedule with a future start_date should be skipped."""
     config = AppConfig(
+        uuid="default",
         buy_time="09:00",
-        exchanges={
-            "test-binance": ExchangeConfig(
-                exchange="binance",
-                api_key="key",
-                api_secret="secret",
-                sandbox=True,
-            )
-        },
-        schedules={
-            "test-btc": ScheduleConfig(
-                exchange="test-binance",
-                pair="BTC/USDT",
-                amount=50.0,
-                every=1,
-                unit="days",
-                start_date=date(2099, 1, 1),
-            )
-        },
+        exchanges=[ExchangeConfig(id="binance", api_key="key", api_secret="secret")],
+        schedules=[ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="days", start_date=date(2099, 1, 1))],
     )
     mock_config.return_value = config
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "skipped"
     assert "start_date" in result["reason"]
@@ -152,25 +126,10 @@ def test_execute_buy_on_start_date(mock_append, mock_buy, mock_create, mock_conf
     """Schedule with start_date equal to today should execute normally."""
     today = datetime.now(timezone.utc).date()
     config = AppConfig(
+        uuid="default",
         buy_time="09:00",
-        exchanges={
-            "test-binance": ExchangeConfig(
-                exchange="binance",
-                api_key="key",
-                api_secret="secret",
-                sandbox=True,
-            )
-        },
-        schedules={
-            "test-btc": ScheduleConfig(
-                exchange="test-binance",
-                pair="BTC/USDT",
-                amount=50.0,
-                every=1,
-                unit="days",
-                start_date=today,
-            )
-        },
+        exchanges=[ExchangeConfig(id="binance", api_key="key", api_secret="secret")],
+        schedules=[ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="days", start_date=today)],
     )
     mock_config.return_value = config
     mock_create.return_value = mock_exchange
@@ -178,7 +137,7 @@ def test_execute_buy_on_start_date(mock_append, mock_buy, mock_create, mock_conf
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "success"
     assert result["order_id"] == "order-123"
@@ -195,7 +154,7 @@ def test_done_key_skips_regardless_of_claim(mock_config, app_config, mock_redis)
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "skipped"
     assert "already completed" in result["reason"]
@@ -211,7 +170,7 @@ def test_claim_key_skips_concurrent_duplicate(mock_config, app_config, mock_redi
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "skipped"
     assert "claimed" in result["reason"]
@@ -231,7 +190,7 @@ def test_success_sets_done_key_and_releases_claim(
 
     from opendrip.scheduling.tasks import execute_buy
 
-    execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     # done_key SET with correct TTL
     set_calls = mock_redis.set.call_args_list
@@ -265,7 +224,7 @@ def test_failure_releases_claim_so_retry_can_proceed(
     from opendrip.scheduling.tasks import execute_buy
 
     result = execute_buy.apply(
-        args=["default", "test-btc", "2024-01-01T09:00:00+00:00"],
+        args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"],
         retries=3,
     ).get()
 
@@ -292,7 +251,7 @@ def test_retry_reacquires_claim_independently(
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "success"
 
@@ -319,8 +278,8 @@ def test_slot_keys_are_namespaced_by_user(
 
     from opendrip.scheduling.tasks import execute_buy
 
-    execute_buy.apply(args=["user-alice", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
-    execute_buy.apply(args=["user-bob", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    execute_buy.apply(args=["user-alice", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
+    execute_buy.apply(args=["user-bob", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     claim_keys = [k for k in set_keys if k.endswith(":claim")]
     assert len(claim_keys) == 2
@@ -341,24 +300,10 @@ def test_done_key_ttl_for_hourly_schedule(
 ):
     """done_key TTL for unit=hours should be every * 3600."""
     config = AppConfig(
+        uuid="default",
         buy_time="09:00",
-        exchanges={
-            "test-binance": ExchangeConfig(
-                exchange="binance",
-                api_key="key",
-                api_secret="secret",
-                sandbox=True,
-            )
-        },
-        schedules={
-            "test-btc": ScheduleConfig(
-                exchange="test-binance",
-                pair="BTC/USDT",
-                amount=50.0,
-                every=4,
-                unit="hours",
-            )
-        },
+        exchanges=[ExchangeConfig(id="binance", api_key="key", api_secret="secret")],
+        schedules=[ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=4, unit="hours")],
     )
     mock_config.return_value = config
     mock_create.return_value = mock_exchange
@@ -366,7 +311,7 @@ def test_done_key_ttl_for_hourly_schedule(
 
     from opendrip.scheduling.tasks import execute_buy
 
-    execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    execute_buy.apply(args=["default", "binance:BTC-USDT:4:hours", "2024-01-01T09:00:00+00:00"]).get()
 
     set_calls = mock_redis.set.call_args_list
     done_set = next((c for c in set_calls if not c.kwargs.get("nx")), None)
@@ -383,25 +328,10 @@ def test_done_key_ttl_for_weekly_schedule(
 ):
     """done_key TTL for unit=weeks, every=2 should be 2 * 7 * 86400."""
     config = AppConfig(
+        uuid="default",
         buy_time="09:00",
-        exchanges={
-            "test-binance": ExchangeConfig(
-                exchange="binance",
-                api_key="key",
-                api_secret="secret",
-                sandbox=True,
-            )
-        },
-        schedules={
-            "test-btc": ScheduleConfig(
-                exchange="test-binance",
-                pair="BTC/USDT",
-                amount=50.0,
-                every=2,
-                unit="weeks",
-                day_of_week=0,
-            )
-        },
+        exchanges=[ExchangeConfig(id="binance", api_key="key", api_secret="secret")],
+        schedules=[ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=2, unit="weeks", day_of_week=0)],
     )
     mock_config.return_value = config
     mock_create.return_value = mock_exchange
@@ -409,7 +339,7 @@ def test_done_key_ttl_for_weekly_schedule(
 
     from opendrip.scheduling.tasks import execute_buy
 
-    execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    execute_buy.apply(args=["default", "binance:BTC-USDT:2:weeks", "2024-01-01T09:00:00+00:00"]).get()
 
     set_calls = mock_redis.set.call_args_list
     done_set = next((c for c in set_calls if not c.kwargs.get("nx")), None)
@@ -442,7 +372,7 @@ def test_max_retries_exceeded_records_failure(
     from opendrip.scheduling.tasks import execute_buy
 
     result = execute_buy.apply(
-        args=["default", "test-btc", "2024-01-01T09:00:00+00:00"],
+        args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"],
         retries=3,
     ).get()
 
@@ -468,7 +398,7 @@ def test_execute_buy_history_includes_user_id(
 
     from opendrip.scheduling.tasks import execute_buy
 
-    execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     record = mock_append.call_args[0][0]
     assert record["user_id"] == "default"
@@ -492,7 +422,7 @@ def test_record_execution_with_missing_cost(mock_append, mock_buy, mock_create, 
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "success"
     mock_append.assert_called_once()
@@ -519,7 +449,7 @@ def test_record_execution_with_zero_cost(mock_append, mock_buy, mock_create, moc
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "success"
     record = mock_append.call_args[0][0]
@@ -541,9 +471,9 @@ def test_dispatch_schedules_enqueues_matching(mock_execute_buy, mock_config, app
         mock_dt.now.return_value = fire_time
         result = dispatch_schedules.apply().get()
 
-    assert result["dispatched"] == ["test-btc"]
+    assert result["dispatched"] == [SCHEDULE_KEY]
     mock_execute_buy.apply_async.assert_called_once_with(
-        args=["default", "test-btc", fire_time.isoformat()],
+        args=["default", SCHEDULE_KEY, fire_time.isoformat()],
         queue="buys.binance",
     )
 
@@ -568,13 +498,14 @@ def test_dispatch_schedules_skips_non_matching(mock_execute_buy, mock_config, ap
 @patch("opendrip.scheduling.tasks.execute_buy")
 def test_dispatch_schedules_multiple_fire(mock_execute_buy, mock_config):
     config = AppConfig(
+        uuid="default",
         buy_time="09:00",
-        exchanges={"ex": ExchangeConfig(exchange="binance", api_key="k", api_secret="s", sandbox=True)},
-        schedules={
-            "s1": ScheduleConfig(exchange="ex", pair="BTC/USDT", amount=50.0, every=1, unit="days"),
-            "s2": ScheduleConfig(exchange="ex", pair="ETH/USDT", amount=25.0, every=1, unit="days"),
-            "s3": ScheduleConfig(exchange="ex", pair="SOL/USDT", amount=10.0, every=1, unit="days"),
-        },
+        exchanges=[ExchangeConfig(id="binance", api_key="k", api_secret="s")],
+        schedules=[
+            ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="days"),
+            ScheduleConfig(exchange_id="binance", pair="ETH/USDT", amount=25.0, every=1, unit="days"),
+            ScheduleConfig(exchange_id="binance", pair="SOL/USDT", amount=10.0, every=1, unit="days"),
+        ],
     )
     mock_config.return_value = config
     fire_time = datetime(2024, 1, 1, 9, 0, tzinfo=timezone.utc)
@@ -585,14 +516,14 @@ def test_dispatch_schedules_multiple_fire(mock_execute_buy, mock_config):
         mock_dt.now.return_value = fire_time
         result = dispatch_schedules.apply().get()
 
-    assert set(result["dispatched"]) == {"s1", "s2", "s3"}
+    assert set(result["dispatched"]) == {"binance:BTC-USDT:1:days", "binance:ETH-USDT:1:days", "binance:SOL-USDT:1:days"}
     assert mock_execute_buy.apply_async.call_count == 3
 
 
 @patch("opendrip.scheduling.tasks._get_config")
 @patch("opendrip.scheduling.tasks.execute_buy")
 def test_dispatch_schedules_empty_config(mock_execute_buy, mock_config):
-    mock_config.return_value = AppConfig(buy_time="09:00", exchanges={}, schedules={})
+    mock_config.return_value = AppConfig(uuid="default", buy_time="09:00", exchanges=[], schedules=[])
 
     from opendrip.scheduling.tasks import dispatch_schedules
 
@@ -627,7 +558,7 @@ def test_dispatch_uses_eta_not_wall_clock(mock_execute_buy, mock_config, app_con
         result = task_func(mock_self)
 
     # Should have fired based on eta (09:00), not wall clock (09:01)
-    assert result["dispatched"] == ["test-btc"]
+    assert result["dispatched"] == [SCHEDULE_KEY]
     mock_execute_buy.apply_async.assert_called_once()
 
 
@@ -644,7 +575,7 @@ def test_circuit_open_fast_fails(mock_append, mock_create, mock_config, app_conf
 
     from opendrip.scheduling.tasks import execute_buy
 
-    result = execute_buy.apply(args=["default", "test-btc", "2024-01-01T09:00:00+00:00"]).get()
+    result = execute_buy.apply(args=["default", SCHEDULE_KEY, "2024-01-01T09:00:00+00:00"]).get()
 
     assert result["status"] == "skipped"
     assert "circuit open" in result["reason"]

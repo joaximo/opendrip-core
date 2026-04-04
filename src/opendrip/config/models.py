@@ -10,16 +10,15 @@ _log = structlog.get_logger()
 class ExchangeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    exchange: str  # ccxt exchange ID (e.g., "binance")
+    id: str  # ccxt exchange ID (e.g., "binance")
     api_key: str
     api_secret: str
     passphrase: str | None = None  # Required by some exchanges (e.g., KuCoin, Coinbase)
-    sandbox: bool = False
 
 
 class ScheduleConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    exchange: str  # References key in exchanges dict
+    exchange_id: str  # References id in exchanges list
     pair: str  # e.g., "BTC/USDT"
     amount: float  # Amount in quote currency
     every: int | None = None  # Interval count (>= 1)
@@ -97,6 +96,20 @@ class ScheduleConfig(BaseModel):
         return self
 
     @property
+    def key(self) -> str:
+        """Stable identifier used for Redis slot keys and history records.
+
+        Derived from the schedule's defining fields so no explicit name is
+        needed in the config. Two schedules with the same exchange_id, pair,
+        and interval/days_of_week would collide — that is a user config error.
+        """
+        pair_safe = self.pair.replace("/", "-")
+        if self.days_of_week is not None:
+            days = ",".join(str(d) for d in sorted(self.days_of_week))
+            return f"{self.exchange_id}:{pair_safe}:dow:{days}"
+        return f"{self.exchange_id}:{pair_safe}:{self.every}:{self.unit}"
+
+    @property
     def is_sub_daily(self) -> bool:
         return self.unit == "hours"
 
@@ -104,9 +117,10 @@ class ScheduleConfig(BaseModel):
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    uuid: str
     buy_time: str | None = None  # Global buy time (HH:MM). Auto-assigned if omitted.
-    exchanges: dict[str, ExchangeConfig]
-    schedules: dict[str, ScheduleConfig]
+    exchanges: list[ExchangeConfig]
+    schedules: list[ScheduleConfig]
 
     @field_validator("buy_time")
     @classmethod
@@ -130,13 +144,24 @@ class AppConfig(BaseModel):
 
         Spreads users across the full 24-hour day to avoid thundering-herd
         load on exchange APIs. In self-hosted mode this is set once in
-        config.yaml; in future SaaS mode it will be assigned at user creation.
+        config.json; in SaaS mode it will be assigned at user creation.
         """
         if self.buy_time is None:
             self.buy_time = f"{random.randint(0, 23):02d}:{random.randint(0, 59):02d}"
             _log.warning(
                 "buy_time_auto_assigned",
                 buy_time=self.buy_time,
-                hint="Set buy_time explicitly in config.yaml to prevent it changing on reload",
+                hint="Set buy_time explicitly in config.json to prevent it changing on reload",
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_exchange_references(self) -> "AppConfig":
+        exchange_ids = {ec.id for ec in self.exchanges}
+        for schedule in self.schedules:
+            if schedule.exchange_id not in exchange_ids:
+                raise ValueError(
+                    f"Schedule for '{schedule.pair}' references exchange '{schedule.exchange_id}' "
+                    f"which is not defined in the exchanges section"
+                )
         return self

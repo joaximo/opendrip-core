@@ -3,7 +3,7 @@ opendrip-core entrypoint.
 
 Usage:
     python -m opendrip          # Prints help
-    python -m opendrip beat     # Starts Celery Beat (reads config.yaml, schedules tasks)
+    python -m opendrip beat     # Starts Celery Beat (reads config.json, schedules tasks)
     python -m opendrip worker   # Starts Celery Worker (executes buy tasks)
 """
 
@@ -55,7 +55,7 @@ def main():
             print("OpenDrip Core — Recurring crypto purchase scheduler")
             print()
             print("Usage:")
-            print("  python -m opendrip beat     Start the scheduler (reads config.yaml)")
+            print("  python -m opendrip beat     Start the scheduler (reads config.json)")
             print("  python -m opendrip worker   Start the task worker (executes buys)")
             print()
             print("Or use Docker Compose:")
@@ -64,10 +64,10 @@ def main():
 
 def _derive_queues() -> str:
     """Build comma-separated queue list from config: dispatcher + buys.<exchange> + DLQ."""
-    from opendrip.config.yaml_config import load_config
+    from opendrip.config.json_config import load_config
 
     config = load_config(settings.config_path)
-    exchange_names = sorted({ec.exchange for ec in config.exchanges.values()})
+    exchange_names = sorted({ec.id for ec in config.exchanges})
     buy_queues = [f"buys.{name}" for name in exchange_names]
     return ",".join(["dispatcher", "buys.dlq"] + buy_queues)
 
