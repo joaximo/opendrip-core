@@ -1,0 +1,31 @@
+{
+  "uuid": "default",
+  "buy_time": "09:14",
+  "exchanges": [
+    {
+      "id": "binance",
+      "api_key": "your-api-key",
+      "api_secret": "your-api-secret"
+    },
+    {
+      "id": "kraken",
+      "api_key": "your-api-key",
+      "api_secret": "your-api-secret"
+    },
+    {
+      "id": "kucoin",
+      "api_key": "your-api-key",
+      "api_secret": "your-api-secret",
+      "passphrase": "your-passphrase"
+    }
+  ],
+  "schedules": [
+    { "exchange_id": "binance", "pair": "BTC/USDT", "amount": 20,  "every": 4, "unit": "hours" },
+    { "exchange_id": "binance", "pair": "ETH/USDT", "amount": 25,  "every": 1, "unit": "days" },
+    { "exchange_id": "binance", "pair": "ETH/USDT", "amount": 30,  "every": 3, "unit": "days",   "start_date": "2026-04-01" },
+    { "exchange_id": "binance", "pair": "BTC/USDT", "amount": 50,  "every": 1, "unit": "weeks",  "day_of_week": 0 },
+    { "exchange_id": "binance", "pair": "BTC/USDT", "amount": 100, "every": 2, "unit": "weeks",  "day_of_week": 0, "start_date": "2026-04-07" },
+    { "exchange_id": "kraken",  "pair": "BTC/EUR",  "amount": 100, "every": 1, "unit": "months", "day_of_month": 1 },
+    { "exchange_id": "binance", "pair": "ETH/USDT", "amount": 10,  "days_of_week": [0, 2, 4] }
+  ]
+}
