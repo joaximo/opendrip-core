@@ -42,3 +42,9 @@ HISTORY_WRITE_FAILED = Counter(
     "opendrip_history_write_failed_total",
     "Total history write failures (buy succeeded but audit trail was not recorded)",
 )
+
+DLQ_TOTAL = Counter(
+    "opendrip_dlq_total",
+    "Tasks sent to dead-letter queue (permanent failures after max retries)",
+    ["exchange", "reason"],
+)

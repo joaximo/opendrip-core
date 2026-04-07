@@ -30,7 +30,11 @@ def _get_redis(url: str) -> redis.Redis:
     if url not in _redis_clients:
         with _redis_lock:
             if url not in _redis_clients:  # double-checked locking
-                _redis_clients[url] = redis.Redis.from_url(url)
+                _redis_clients[url] = redis.Redis.from_url(
+                    url,
+                    decode_responses=True,
+                    max_connections=10,
+                )
     return _redis_clients[url]
 
 

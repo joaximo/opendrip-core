@@ -19,30 +19,14 @@ services:
   #     timeout: 5s
   #     retries: 5
 
-  worker:
-    build: .
-    command: python -m opendrip worker
-    restart: unless-stopped
-    env_file: .env
-    volumes:
-      - ./config.yaml:/app/config.yaml:ro
-      - history_data:/data
-    depends_on:
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-
+  # Dispatcher - runs Celery Beat (single instance, minimal resources)
   beat:
     build: .
     command: python -m opendrip beat
     restart: unless-stopped
     env_file: .env
     volumes:
-      - ./config.yaml:/app/config.yaml:ro
+      - ./config.json:/app/config.json:ro
       - beat_data:/data
     depends_on:
       redis:
@@ -52,6 +36,67 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  # Generic worker - processes all queues. Use this for simple setups.
+  worker:
+    build: .
+    command: python -m opendrip worker
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - history_data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      replicas: 1
+
+  # Per-exchange workers - uncomment and configure based on your config.json
+  # Each exchange gets dedicated workers, preventing slow exchanges from
+  # blocking others. Scale replicas up/down as needed.
+  #
+  # Example for Binance-heavy setup:
+  # worker-binance:
+  #   build: .
+  #   command: celery -A opendrip.scheduling.app worker --loglevel=info --concurrency=20 -Q buys.binance
+  #   restart: unless-stopped
+  #   env_file: .env
+  #   volumes:
+  #     - ./config.json:/app/config.json:ro
+  #     - history_data:/data
+  #   depends_on:
+  #     redis:
+  #       condition: service_healthy
+  #   deploy:
+  #     replicas: 2
+  #
+  # Example for Kraken:
+  # worker-kraken:
+  #   build: .
+  #   command: celery -A opendrip.scheduling.app worker --loglevel=info --concurrency=5 -Q buys.kraken
+  #   restart: unless-stopped
+  #   env_file: .env
+  #   volumes:
+  #     - ./config.json:/app/config.json:ro
+  #     - history_data:/data
+  #   depends_on:
+  #     redis:
+  #       condition: service_healthy
+  #   deploy:
+  #     replicas: 1
+
+  # To enable per-exchange workers:
+  # 1. Copy the worker-binance example above
+  # 2. Replace 'buys.binance' with your exchange queue name (from config.json)
+  # 3. Adjust --concurrency based on expected load
+  # 4. Set deploy.replicas based on throughput needs
+  # 5. Comment out the generic 'worker' service above
 
 volumes:
   history_data:

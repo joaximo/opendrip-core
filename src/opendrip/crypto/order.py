@@ -18,6 +18,9 @@ def place_market_buy(
 
     Returns the ccxt order dict.
     """
+    if not exchange.markets:
+        raise ValueError(f"Market data not available for {exchange.id}")
+
     symbol_info = exchange.markets.get(pair)
     if symbol_info is None:
         raise ValueError(f"Trading pair '{pair}' not available on {exchange.id}")

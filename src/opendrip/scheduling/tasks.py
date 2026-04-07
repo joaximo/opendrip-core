@@ -8,6 +8,7 @@ from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
 
 from opendrip.config.json_config import load_config
+from opendrip.config.models import ExchangeConfig, ScheduleConfig
 from opendrip.config.settings import settings
 from opendrip.crypto.exchange import create_exchange
 from opendrip.crypto.order import place_market_buy
@@ -32,13 +33,14 @@ import threading
 _config = None
 _config_mtime = None
 _config_lock = threading.RLock()
+_config_index = {}  # (hour, minute) -> [schedule indices]
 _redis = None
 _redis_lock = threading.Lock()
 
 DLQ_QUEUE = "buys.dlq"
 
 # Slot-based idempotency constants
-SLOT_CLAIM_TTL = 3600  # seconds — claim lock lives up to 1 hour (covers retries)
+SLOT_CLAIM_TTL = 180  # seconds — claim lock covers execution window + small delays
 CIRCUIT_TIMEOUT = 300  # seconds — circuit breaker stays open for 5 minutes
 CIRCUIT_THRESHOLD = 5  # consecutive failures to trip the circuit
 HALF_OPEN_TTL = 60  # seconds — probe lock in half-open state
@@ -72,32 +74,107 @@ def _slot_done_ttl(schedule) -> int:
     return 86400  # days, days_of_week: 24 hours
 
 
-def _send_to_dlq(task: Task, error: str, reason: str) -> None:
-    """Publish a failed task's payload to the dead-letter queue for admin review.
+def _build_time_index(config) -> dict[tuple[int, int], list[int]]:
+    """Build a lookup index keyed by (hour, minute) -> list of schedule indices.
 
-    The DLQ message contains enough context to understand what failed and
-    potentially retry the buy manually. It is NOT re-consumed by workers
-    automatically — it requires an admin tool or manual intervention.
+    This enables O(1) lookup for candidate schedules instead of O(n) scan.
+    For SaaS, this would be replaced by a DB query: WHERE fire_hour=? AND fire_minute=?
     """
-    try:
-        r = _get_redis()
-        payload = json.dumps(
-            {
-                "task_id": task.request.id,
-                "user_id": task.request.args[0] if task.request.args else None,
-                "schedule": task.request.args[1] if task.request.args else None,
-                "scheduled_at": task.request.args[2] if len(task.request.args) > 2 else None,
-                "error": error,
-                "reason": reason,
-                "retries": task.request.retries,
-                "failed_at": datetime.now(timezone.utc).isoformat(),
-            },
-            default=str,
-        )
-        r.lpush(DLQ_QUEUE, payload)
-        logger.info("sent_to_dlq", task_id=task.request.id, error=reason)
-    except Exception:
-        logger.exception("dlq_publish_failed")
+    index: dict[tuple[int, int], list[int]] = {}
+    buy_hour, buy_minute = map(int, config.buy_time.split(":"))
+
+    for i, schedule in enumerate(config.schedules):
+        if schedule.days_of_week is not None:
+            # days_of_week schedules fire every matching day at buy_time
+            key = (buy_hour, buy_minute)
+            index.setdefault(key, []).append(i)
+        elif schedule.unit == "hours":
+            # Hourly schedules fire every 'every' hour at buy_minute
+            key = (schedule.every, buy_minute)  # Use every as hour bucket for quick modulo
+            index.setdefault(key, []).append(i)
+        else:
+            # Daily, weekly, monthly — all fire at buy_time
+            key = (buy_hour, buy_minute)
+            index.setdefault(key, []).append(i)
+
+    return index
+
+
+def _load_schedule_and_exchange(config, schedule_name: str) -> tuple[ScheduleConfig, ExchangeConfig] | None:
+    """Load schedule and exchange config by schedule name. Returns None if not found."""
+    schedule = next((s for s in config.schedules if s.key == schedule_name), None)
+    if schedule is None:
+        return None
+    exchange_conf = next((e for e in config.exchanges if e.id == schedule.exchange_id), None)
+    if exchange_conf is None:
+        return None
+    return schedule, exchange_conf
+
+
+def _validate_schedule_date(schedule: ScheduleConfig) -> bool:
+    """Check if schedule's start_date has been reached. Returns False if not yet."""
+    if schedule.start_date is not None:
+        today = datetime.now(timezone.utc).date()
+        if today < schedule.start_date:
+            return False
+    return True
+
+
+def _execute_order(
+    exchange_conf: ExchangeConfig,
+    schedule: ScheduleConfig,
+    log,
+) -> tuple[dict, bool]:
+    """Execute the order and return (order_result, order_submitted).
+
+    Raises exceptions on failure.
+    """
+    exchange = create_exchange(
+        exchange_conf.id,
+        exchange_conf.api_key,
+        exchange_conf.api_secret,
+        passphrase=exchange_conf.passphrase,
+    )
+
+    symbol_info = exchange.markets.get(schedule.pair)
+    if symbol_info is None:
+        raise ValueError(f"Trading pair '{schedule.pair}' not available on {exchange.id}")
+
+    min_cost = symbol_info.get("limits", {}).get("cost", {}).get("min")
+    if min_cost and schedule.amount < min_cost:
+        raise ValueError(f"Amount {schedule.amount} below {exchange.id} minimum {min_cost} for {schedule.pair}")
+
+    order = place_market_buy(
+        exchange,
+        schedule.pair,
+        schedule.amount,
+        max_slippage_percent=settings.max_slippage_percent,
+    )
+    return order, True
+
+
+def _send_to_dlq(task: Task, exchange_name: str, error: str, reason: str) -> None:
+    """Record a permanent failure (after max retries) for admin review.
+
+    Uses Prometheus counters for aggregate monitoring and structured logging
+    for individual task inspection. Individual task details are searchable
+    via log aggregation tools (Loki, Datadog, etc.).
+    """
+    from opendrip.metrics import DLQ_TOTAL
+
+    DLQ_TOTAL.labels(exchange=exchange_name, reason=reason).inc()
+    logger.error(
+        "task_sent_to_dlq",
+        task_id=task.request.id,
+        user_id=task.request.args[0] if task.request.args else None,
+        schedule=task.request.args[1] if task.request.args else None,
+        scheduled_at=task.request.args[2] if len(task.request.args) > 2 else None,
+        exchange=exchange_name,
+        error=error,
+        reason=reason,
+        retries=task.request.retries,
+        failed_at=datetime.now(timezone.utc).isoformat(),
+    )
 
 
 def _get_redis() -> redis.Redis:
@@ -122,7 +199,7 @@ def _get_config():
     In self-hosted mode the file is read from disk with mtime-based invalidation.
     In SaaS mode this will be replaced by a DB query with TTL cache.
     """
-    global _config, _config_mtime
+    global _config, _config_mtime, _config_index
     from pathlib import Path
 
     if not settings.config_hot_reload:
@@ -132,6 +209,7 @@ def _get_config():
                 config_path = Path(settings.config_path)
                 _config = load_config(str(config_path))
                 _config_mtime = None
+                _config_index = _build_time_index(_config)
                 logger.info("config_loaded", path=str(config_path))
         return _config
 
@@ -143,18 +221,23 @@ def _get_config():
 
     with _config_lock:
         if _config is None or current_mtime != _config_mtime:
-            old_buy_time = _config.buy_time if _config else None
-            new_config = load_config(str(config_path))
-            # If buy_time wasn't explicitly set in JSON and we had an old value,
-            # preserve it so auto-assigned buy_time doesn't change on every reload.
-            if old_buy_time is not None:
-                with open(config_path) as f:
-                    raw = json.load(f)
-                if raw.get("buy_time") is None:
-                    new_config.buy_time = old_buy_time
-            _config = new_config
-            _config_mtime = current_mtime
-            logger.info("config_loaded", path=str(config_path), mtime=current_mtime)
+            try:
+                old_buy_time = _config.buy_time if _config else None
+                new_config = load_config(str(config_path))
+                # If buy_time wasn't explicitly set in JSON and we had an old value,
+                # preserve it so auto-assigned buy_time doesn't change on every reload.
+                if old_buy_time is not None:
+                    with open(config_path) as f:
+                        raw = json.load(f)
+                    if raw.get("buy_time") is None:
+                        new_config.buy_time = old_buy_time
+                _config = new_config
+                _config_mtime = current_mtime
+                _config_index = _build_time_index(_config)
+                logger.info("config_loaded", path=str(config_path), mtime=current_mtime)
+            except Exception:
+                logger.exception("config_reload_failed", path=str(config_path))
+                # Keep old config — better than crashing all in-flight tasks
     return _config
 
 
@@ -287,7 +370,17 @@ def dispatch_schedules(self: Task) -> dict:
     DISPATCH_TOTAL.inc()
     scheduled_at = now.isoformat()
     exchanges_by_id = {ec.id: ec for ec in config.exchanges}
-    for schedule in config.schedules:
+
+    # Use time-bucket index to get candidate schedules (O(1) lookup vs O(n) scan)
+    # For SaaS, this would be: db.get_schedules_for_minute(now.hour, now.minute)
+    # If index is empty (e.g., in tests without config_hot_reload), fall back to iterating all.
+    if _config_index:
+        candidate_indices = _config_index.get((now.hour, now.minute), [])
+    else:
+        candidate_indices = list(range(len(config.schedules)))
+
+    for idx in candidate_indices:
+        schedule = config.schedules[idx]
         schedule_key = schedule.key
         try:
             if should_fire(schedule, now, config.buy_time):
@@ -339,73 +432,35 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
 
     config = _get_config()
 
-    # Initialize to None so the SoftTimeLimitExceeded handler can safely
-    # reference them even if the timeout fires before the real assignment.
-    exchange_conf = None
-    schedule = None
-
-    # Load schedule config
-    schedule = next((s for s in config.schedules if s.key == schedule_name), None)
-    if schedule is None:
+    # Load schedule and exchange config
+    result = _load_schedule_and_exchange(config, schedule_name)
+    if result is None:
         log.warning("schedule_not_found")
-        try:
-            append_execution(
-                {
-                    "user_id": user_id,
-                    "schedule": schedule_name,
-                    "status": "skipped",
-                    "error": "schedule not found in config",
-                    "executed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-        except Exception:
-            logger.exception("record_execution_failed", schedule=schedule_name, status="skipped")
+        _record_execution(user_id, schedule_name, "", None, status="skipped", error="schedule not found in config")
         return {"status": "skipped", "reason": "schedule not found in config"}
 
-    # Load exchange config
-    exchange_conf = next((e for e in config.exchanges if e.id == schedule.exchange_id), None)
-    if exchange_conf is None:
-        log.error("exchange_not_found", exchange=schedule.exchange_id)
-        try:
-            append_execution(
-                {
-                    "user_id": user_id,
-                    "schedule": schedule_name,
-                    "exchange": schedule.exchange_id,
-                    "status": "failed",
-                    "error": f"exchange '{schedule.exchange_id}' not in config",
-                    "executed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-        except Exception:
-            logger.exception("record_execution_failed", schedule=schedule_name, status="failed")
-        return {"status": "failed", "reason": f"exchange '{schedule.exchange_id}' not in config"}
+    schedule, exchange_conf = result
 
     # Start date gate — skip if today is before the configured start date
-    if schedule.start_date is not None:
-        today = datetime.now(timezone.utc).date()
-        if today < schedule.start_date:
-            log.info("start_date_not_reached", start_date=schedule.start_date.isoformat())
-            return {"status": "skipped", "reason": f"start_date {schedule.start_date} not yet reached"}
+    if not _validate_schedule_date(schedule):
+        log.info("start_date_not_reached", start_date=schedule.start_date.isoformat())
+        return {"status": "skipped", "reason": f"start_date {schedule.start_date} not yet reached"}
 
     r = _get_redis()
     claim_key, done_key = _slot_keys(user_id, schedule_name, scheduled_at, schedule.is_sub_daily)
     done_ttl = _slot_done_ttl(schedule)
 
     # done_key: set only after a successful order — permanent dedup guard for this slot.
-    # Stable across retries because it carries no task ID, just "buy happened".
     if r.exists(done_key):
         log.info("slot_done_skip", key=done_key)
         return {"status": "skipped", "reason": "buy already completed for this slot"}
 
-    # claim_key: short-lived lock — one worker at a time, released on every failure
-    # so retries can re-acquire. Prevents concurrent duplicate execution.
+    # claim_key: short-lived lock — one worker at a time
     if not r.set(claim_key, "1", nx=True, ex=SLOT_CLAIM_TTL):
         log.info("slot_claimed_skip", key=claim_key)
         return {"status": "skipped", "reason": "slot already claimed by another worker"}
 
-    # Circuit breaker — fast-fail if this exchange is known to be down.
-    # Release claim so the slot isn't permanently locked; the buy is simply missed.
+    # Circuit breaker — fast-fail if this exchange is known to be down
     if _circuit_is_open(exchange_conf.id):
         r.delete(claim_key)
         log.warning("circuit_open_skip", exchange=exchange_conf.id)
@@ -417,71 +472,24 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             status="skipped",
             error="circuit open — exchange unavailable",
         )
-        BUY_TOTAL.labels(
-            exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="skipped"
-        ).inc()
+        BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="skipped").inc()
         return {"status": "skipped", "reason": f"circuit open for {exchange_conf.id}"}
 
-    # Track whether we have entered the critical section (order submitted to exchange).
-    # Used by the SoftTimeLimitExceeded handler to decide whether to release the claim.
     order_submitted = False
+    exchange_name = exchange_conf.id
 
     try:
-        # Time the entire critical section: exchange creation + validation + order.
-        # This includes the cost of _get_markets() on cache miss, which can add
-        # seconds and is important to capture in the metric.
         with BUY_DURATION_SECONDS.labels(exchange=exchange_conf.id).time():
-            # Connect to exchange
-            exchange = create_exchange(
-                exchange_conf.id,
-                exchange_conf.api_key,
-                exchange_conf.api_secret,
-                passphrase=exchange_conf.passphrase,
-            )
+            order, order_submitted = _execute_order(exchange_conf, schedule, log)
 
-            # Validate minimum order size
-            symbol_info = exchange.markets.get(schedule.pair)
-            if symbol_info is None:
-                error_msg = f"Trading pair '{schedule.pair}' not available on {exchange.id}"
-                log.error("pair_not_found", pair=schedule.pair, exchange=exchange.id)
-                _record_execution(
-                    user_id, schedule_name, exchange_conf.id, schedule, status="failed", error=error_msg
-                )
-                r.delete(claim_key)
-                return {"status": "failed", "reason": error_msg}
-
-            min_cost = symbol_info.get("limits", {}).get("cost", {}).get("min")
-            if min_cost and schedule.amount < min_cost:
-                error_msg = f"Amount {schedule.amount} below {exchange.id} minimum {min_cost} for {schedule.pair}"
-                log.warning("below_min_order", amount=schedule.amount, min_cost=min_cost, pair=schedule.pair)
-                _record_execution(
-                    user_id, schedule_name, exchange_conf.id, schedule, status="failed", error=error_msg
-                )
-                r.delete(claim_key)
-                return {"status": "failed", "reason": error_msg}
-
-            # Place order.
-            order = place_market_buy(
-                exchange,
-                schedule.pair,
-                schedule.amount,
-                max_slippage_percent=settings.max_slippage_percent,
-            )
-            # The order has been placed — from this point the order may
-            # have reached the exchange. If a post-placement error occurs,
-            # keep the claim key to prevent duplicate buys on retry.
-            order_submitted = True
         log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
         _cb_record_success(exchange_conf.id)
 
-        # Mark slot as done (dedup guard) and release the claim.
         r.set(done_key, "1", ex=done_ttl)
         r.delete(claim_key)
 
         _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="success", order=order)
-        BUY_TOTAL.labels(
-            exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="success"
-        ).inc()
+        BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="success").inc()
 
         return {"status": "success", "order_id": order.get("id")}
 
@@ -495,9 +503,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         if self.request.retries < self.max_retries:
             countdown = min(300 * (2**self.request.retries), 600)
             log.warning("rate_limit_retrying", error=str(exc), attempt=self.request.retries, countdown=countdown)
-            _record_execution(
-                user_id, schedule_name, exchange_conf.id, schedule, status="retrying", error=str(exc)
-            )
+            _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="retrying", error=str(exc))
             raise self.retry(exc=exc, countdown=countdown)
         else:
             log.error("rate_limit_max_retries", error=str(exc), attempts=self.request.retries + 1)
@@ -509,7 +515,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 status="failed",
                 error=f"Max retries exceeded (rate limited): {exc}",
             )
-            _send_to_dlq(self, str(exc), "rate_limit_max_retries")
+            _send_to_dlq(self, exchange_conf.id, str(exc), "rate_limit_max_retries")
             return {"status": "failed", "reason": f"max retries exceeded (rate limited): {exc}"}
 
     except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as exc:
@@ -521,9 +527,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             r.delete(claim_key)
         if self.request.retries < self.max_retries:
             log.warning("transient_error_retrying", error=str(exc), attempt=self.request.retries)
-            _record_execution(
-                user_id, schedule_name, exchange_conf.id, schedule, status="retrying", error=str(exc)
-            )
+            _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="retrying", error=str(exc))
             raise self.retry(exc=exc)
         else:
             log.error("max_retries_exceeded", error=str(exc), attempts=self.request.retries + 1)
@@ -535,7 +539,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 status="failed",
                 error=f"Max retries exceeded: {exc}",
             )
-            _send_to_dlq(self, str(exc), "transient_error_max_retries")
+            _send_to_dlq(self, exchange_conf.id, str(exc), "transient_error_max_retries")
             return {"status": "failed", "reason": f"max retries exceeded: {exc}"}
 
     except ccxt.InsufficientFunds as exc:
@@ -604,7 +608,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 status="failed",
                 error="Task timed out after 90s (max retries reached)",
             )
-            _send_to_dlq(self, "SoftTimeLimitExceeded", "timeout_max_retries")
+            _send_to_dlq(self, exchange_name, "SoftTimeLimitExceeded", "timeout_max_retries")
             return {"status": "failed", "reason": "task timed out (max retries reached)"}
 
     except Exception as exc:
@@ -616,7 +620,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             r.delete(claim_key)
         if self.request.retries < self.max_retries:
             raise self.retry(exc=exc)
-        _send_to_dlq(self, str(exc), "unexpected_error_max_retries")
+        _send_to_dlq(self, exchange_conf.id, str(exc), "unexpected_error_max_retries")
         return {"status": "failed", "reason": str(exc)}
 
 
