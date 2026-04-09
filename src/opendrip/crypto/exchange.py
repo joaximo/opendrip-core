@@ -14,7 +14,7 @@ MARKETS_RELOAD_INTERVAL = 86400  # 24 hours — normal refresh TTL
 MARKETS_STALE_TTL = 86400 * 7  # 7 days — stale backup survives extended outages
 MARKETS_RETRY_INTERVAL = 3600  # 1 hour — retry TTL when load_markets() fails
 MARKETS_LOCK_TTL = 30  # seconds — lock expires if winner dies mid-load
-MARKETS_NOTIFY_CHANNEL = "markets:notify"  # Redis list for BLPOP notification
+MARKETS_NOTIFY_CHANNEL_PREFIX = "markets:notify"  # Per-exchange Redis list for BLPOP notification
 
 # Redis keys used per exchange+mode:
 #   markets:{exchange}:{mode}        — hot cache, TTL=24h (or 1h during outage)
@@ -87,8 +87,9 @@ def _get_markets(exchange_name: str, exchange_class) -> dict:
                     raise  # no stale fallback — propagate so the task fails/retries
             finally:
                 r.delete(lock_key)
-                # Notify all waiting workers that cache is ready (or failed)
-                r.lpush(MARKETS_NOTIFY_CHANNEL, exchange_name)
+                # Notify workers waiting on THIS exchange's channel (per-exchange channel
+                # prevents workers for Exchange B from being woken by Exchange A's load).
+                r.lpush(f"{MARKETS_NOTIFY_CHANNEL_PREFIX}:{exchange_name}", exchange_name)
 
         # Another worker holds the lock — block via BLPOP instead of polling.
         # This uses zero Redis ops while waiting. The loader pushes to the
@@ -104,7 +105,7 @@ def _get_markets(exchange_name: str, exchange_class) -> dict:
                 f"loader may have crashed (lock TTL={MARKETS_LOCK_TTL}s)"
             )
         # Block until the loader notifies us, or timeout as a safety net
-        r.blpop(MARKETS_NOTIFY_CHANNEL, timeout=MARKETS_LOCK_TTL)
+        r.blpop(f"{MARKETS_NOTIFY_CHANNEL_PREFIX}:{exchange_name}", timeout=MARKETS_LOCK_TTL)
 
 
 def create_exchange(

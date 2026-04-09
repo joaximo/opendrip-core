@@ -101,7 +101,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 
 def start_health_server(port: int = 8080) -> ThreadingHTTPServer:
-    host = getattr(settings, "health_check_host", "0.0.0.0")
+    host = settings.health_check_host
     server = ThreadingHTTPServer((host, port), HealthHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

@@ -7,7 +7,7 @@ from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
 
 from opendrip.config.json_config import load_config
-from opendrip.config.models import ExchangeConfig, ScheduleConfig
+from opendrip.config.models import AppConfig, ExchangeConfig, ScheduleConfig
 from opendrip.config.settings import settings
 from opendrip.crypto.exchange import create_exchange
 from opendrip.crypto.order import place_market_buy
@@ -67,15 +67,19 @@ def _slot_done_ttl(schedule) -> int:
     if schedule.unit == "weeks":
         return schedule.every * 7 * 86400
     if schedule.unit == "months":
-        return schedule.every * 30 * 86400
+        return schedule.every * 32 * 86400  # 32 days covers 31-day months + clock skew buffer
     return 86400  # days, days_of_week: 24 hours
 
 
 def _build_time_index(config) -> dict[tuple[int, int], list[int]]:
     """Build a lookup index keyed by (hour, minute) -> list of schedule indices.
 
-    This enables O(1) lookup for candidate schedules instead of O(n) scan.
-    For SaaS, this would be replaced by a DB query: WHERE fire_hour=? AND fire_minute=?
+    Non-hourly schedules have a fixed fire time (buy_time), so they map to exactly
+    one (hour, minute) key. Hourly schedules can fire at any hour, so they are added
+    to all 24 (h, buy_minute) keys — should_fire() does the exact elapsed-hours check.
+
+    For SaaS, this would be replaced by a DB query: WHERE fire_minute=? (plus
+    server-side filtering for hourly intervals).
     """
     index: dict[tuple[int, int], list[int]] = {}
     buy_hour, buy_minute = map(int, config.buy_time.split(":"))
@@ -86,9 +90,13 @@ def _build_time_index(config) -> dict[tuple[int, int], list[int]]:
             key = (buy_hour, buy_minute)
             index.setdefault(key, []).append(i)
         elif schedule.unit == "hours":
-            # Hourly schedules fire every 'every' hour at buy_minute
-            key = (schedule.every, buy_minute)  # Use every as hour bucket for quick modulo
-            index.setdefault(key, []).append(i)
+            # Hourly schedules can fire at any hour — the exact elapsed-hours check
+            # is done by should_fire() at dispatch time. Add to all (h, buy_minute)
+            # slots so the dispatcher always considers them, regardless of which hour
+            # it is. This costs 24 extra index entries per hourly schedule but avoids
+            # the previous bug where key=(every, buy_minute) only matched one hour.
+            for h in range(24):
+                index.setdefault((h, buy_minute), []).append(i)
         else:
             # Daily, weekly, monthly — all fire at buy_time
             key = (buy_hour, buy_minute)
@@ -209,21 +217,27 @@ def _get_config():
         if _config is None or current_mtime != _config_mtime:
             try:
                 old_buy_time = _config.buy_time if _config else None
-                new_config = load_config(str(config_path))
+                with open(config_path) as f:
+                    raw = json.load(f)
+                new_config = AppConfig(**raw)
                 # If buy_time wasn't explicitly set in JSON and we had an old value,
                 # preserve it so auto-assigned buy_time doesn't change on every reload.
-                if old_buy_time is not None:
-                    with open(config_path) as f:
-                        raw = json.load(f)
-                    if raw.get("buy_time") is None:
-                        new_config.buy_time = old_buy_time
+                # Use the same raw dict — avoids a second file read and the race where
+                # a deploy tool could modify the file between two reads.
+                if old_buy_time is not None and raw.get("buy_time") is None:
+                    new_config.buy_time = old_buy_time
                 _config = new_config
                 _config_mtime = current_mtime
                 _config_index = _build_time_index(_config)
                 logger.info("config_loaded", path=str(config_path), mtime=current_mtime)
             except Exception:
+                if _config is None:
+                    # No previous config to fall back to — propagate so the task
+                    # fails cleanly with a clear error rather than crashing callers
+                    # with AttributeError when they access None.schedules.
+                    raise
                 logger.exception("config_reload_failed", path=str(config_path))
-                # Keep old config — better than crashing all in-flight tasks
+                # Keep last known good config — better than crashing in-flight tasks
     return _config
 
 
@@ -579,12 +593,13 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         return {"status": "failed", "reason": "authentication error — check API keys"}
 
     except ccxt.InsufficientFunds as exc:
-        # User-level: user's account has insufficient funds
-        _cb_record_failure(user_id, exchange_conf.id, is_exchange_level=False)
-        log.error("insufficient_funds", error=str(exc), user_id=user_id)
-        _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="failed", error=str(exc))
+        # Insufficient funds is a balance problem, not an exchange/API issue.
+        # Do NOT trip the circuit breaker — the exchange is healthy and the user's
+        # credentials work. The buy is skipped; the next scheduled slot will try again.
+        log.warning("insufficient_funds_skipped", error=str(exc), user_id=user_id)
+        _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="skipped", error=str(exc))
         r.delete(claim_key)
-        return {"status": "failed", "reason": str(exc)}
+        return {"status": "skipped", "reason": str(exc)}
 
     except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as exc:
         # Exchange-level: exchange is down or network issues

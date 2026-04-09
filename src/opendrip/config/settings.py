@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     redis_max_connections: int = 0  # 0 = auto-calculate from worker_concurrency
     max_slippage_percent: float = 2.0
     health_check_port: int = 8080
-    health_check_host: str = "127.0.0.1"
+    health_check_host: str = "0.0.0.0"  # Bind on all interfaces — required for K8s probes and external monitors
     health_check_enabled: bool = True
     user_id: str = "default"  # Fallback for self-hosted; SaaS should override via env
     config_path: str = "config.json"
