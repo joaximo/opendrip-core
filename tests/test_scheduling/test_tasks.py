@@ -606,26 +606,28 @@ def test_circuit_half_open_elects_one_probe(
     mock_create.return_value = mock_exchange
     mock_buy.return_value = successful_order
 
-    # cb:opened absent, cb:failures present → half-open
-    def exists_side_effect(key):
-        if "opened" in key:
-            return 0
-        if "failures" in key:
-            return 1
-        return 0
+    from opendrip.config.settings import settings
 
-    mock_redis.exists.side_effect = exists_side_effect
+    # :opened absent, exchange :failures at threshold → half-open recovery window.
+    # User-level :failures absent → user circuit is clean.
+    mock_redis.exists.side_effect = lambda key: 0  # no :opened keys
 
-    # First call: SET NX on cb:half-open succeeds → probe elected
-    # Second call: slot claim (also SET NX) succeeds
-    set_results = [True, True]  # half-open NX, claim NX
-    mock_redis.set.side_effect = lambda *a, **kw: set_results.pop(0) if set_results else True
+    def get_side_effect(key):
+        if "exchange" in key and "failures" in key:
+            # Return failure count at threshold to trigger half-open probe
+            return str(settings.circuit_breaker_exchange_threshold)
+        return None  # user failures absent → user circuit closed
+
+    mock_redis.get.side_effect = get_side_effect
+
+    # First call: SET NX on exchange cb:half-open succeeds → probe elected
+    mock_redis.set.side_effect = lambda *a, **kw: True
 
     from opendrip.scheduling.tasks import _circuit_is_open
 
     assert _circuit_is_open("user1", "binance") is False  # probe elected
 
-    # Second task: SET NX on cb:half-open fails → fast-fail
+    # Second task: SET NX on exchange cb:half-open fails → non-probe fast-fails
     mock_redis.set.side_effect = lambda *a, **kw: False
     assert _circuit_is_open("user1", "binance") is True  # non-probe fast-fails
 

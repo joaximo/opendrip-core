@@ -129,8 +129,12 @@ from cryptography.fernet import Fernet, InvalidToken
 # Populated on first call to _load_keks(). None means "not yet loaded".
 _kek_cache: dict[str, Fernet] | None = None
 
-# Populated on first call to _get_active_version(). None means "not yet loaded".
-_active_version_cache: str | None = None
+# Sentinel that distinguishes "not yet loaded" from "loaded and confirmed absent".
+# Using None as the sentinel would break the cache when no active version is set:
+# the guard `if _active_version_cache is not None` would skip the cache and re-read
+# the environment variable on every call.
+_ACTIVE_VERSION_UNSET = object()
+_active_version_cache: object = _ACTIVE_VERSION_UNSET
 
 
 def _load_keks() -> dict[str, Fernet]:
@@ -175,18 +179,16 @@ def _get_active_version() -> str | None:
     """Return the active KEK version string (e.g. 'v1'), or None if not set.
 
     Reads CREDENTIALS_ACTIVE_KEK_VERSION and normalises to lowercase.
-    Cached after first call.
+    Cached after first call — including the None case (no active version set),
+    so the environment is never read more than once per process lifetime.
     """
     global _active_version_cache
-    if _active_version_cache is not None:
-        return _active_version_cache
+    if _active_version_cache is not _ACTIVE_VERSION_UNSET:
+        return _active_version_cache  # type: ignore[return-value]
 
     raw = os.environ.get("CREDENTIALS_ACTIVE_KEK_VERSION", "").strip()
-    if not raw:
-        return None
-
-    _active_version_cache = raw.lower()
-    return _active_version_cache
+    _active_version_cache = raw.lower() if raw else None
+    return _active_version_cache  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------

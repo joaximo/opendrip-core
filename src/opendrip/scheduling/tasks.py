@@ -39,7 +39,7 @@ DLQ_QUEUE = "buys.dlq"
 
 # Slot-based idempotency constants
 SLOT_CLAIM_TTL = 180  # seconds — claim lock covers execution window + small delays
-CIRCUIT_TIMEOUT = 300  # seconds — circuit breaker stays open for 5 minutes
+CIRCUIT_TIMEOUT = settings.circuit_breaker_timeout  # configurable via CIRCUIT_BREAKER_TIMEOUT env var
 HALF_OPEN_TTL = 60  # seconds — probe lock in half-open state
 
 
@@ -266,9 +266,16 @@ def _circuit_is_open_exchange(r, exchange_name: str) -> bool:
     if r.exists(f"cb:exchange:{exchange_name}:opened"):
         return True
 
-    if not r.exists(f"cb:exchange:{exchange_name}:failures"):
+    # Only enter half-open mode if the accumulated failure count is at or above
+    # threshold. Without this check, any single failure creates a :failures key
+    # (count=1) that would incorrectly activate the probe gate, blocking all
+    # workers from an exchange that is actually healthy.
+    count = r.get(f"cb:exchange:{exchange_name}:failures")
+    if count is None or int(count) < settings.circuit_breaker_exchange_threshold:
         return False
 
+    # :opened has expired but failures >= threshold — half-open recovery window.
+    # Allow one probe through; block all others until the probe resolves.
     is_probe = r.set(f"cb:exchange:{exchange_name}:half-open", "1", nx=True, ex=HALF_OPEN_TTL)
     if is_probe:
         logger.info("circuit_exchange_half_open_probe", exchange=exchange_name)
@@ -281,7 +288,8 @@ def _circuit_is_open_user(r, user_id: str, exchange_name: str) -> bool:
     if r.exists(f"cb:user:{user_id}:{exchange_name}:opened"):
         return True
 
-    if not r.exists(f"cb:user:{user_id}:{exchange_name}:failures"):
+    count = r.get(f"cb:user:{user_id}:{exchange_name}:failures")
+    if count is None or int(count) < settings.circuit_breaker_user_threshold:
         return False
 
     is_probe = r.set(f"cb:user:{user_id}:{exchange_name}:half-open", "1", nx=True, ex=HALF_OPEN_TTL)
@@ -368,7 +376,16 @@ def _cb_record_failure_at_level(
 
 
 def _cb_record_success(user_id: str, exchange_name: str) -> None:
-    """Reset both exchange-level and user-level circuit breakers."""
+    """Reset both exchange-level and user-level circuit breakers.
+
+    Exchange-level reset is safe here. When the exchange circuit is open
+    (:opened exists), all workers are blocked — no task can reach this
+    point. The only path through is the half-open probe (one worker allowed
+    after :opened expires with failures >= threshold). If that probe
+    succeeds, the exchange is back: resetting the circuit is correct.
+    When the exchange circuit is fully closed, the exchange key deletes are
+    no-ops (the keys do not exist).
+    """
     r = _get_redis()
     r.delete(
         f"cb:exchange:{exchange_name}:failures",
