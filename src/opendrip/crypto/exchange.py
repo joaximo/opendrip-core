@@ -120,8 +120,8 @@ def create_exchange(
     Each call returns a fresh authenticated instance — credentials are never
     stored beyond the task that calls this function.
 
-    Credentials are decrypted if CREDENTIALS_MASTER_KEY is set (SaaS mode).
-    In self-hosted mode (no master key) they pass through unchanged.
+    Credentials are decrypted via envelope encryption if CREDENTIALS_KEK_*
+    variables are set (SaaS mode). In self-hosted mode they pass through unchanged.
 
     Markets are injected after construction, which is the standard ccxt pattern
     (load_markets() also sets exchange.markets post-construction). The exchange
