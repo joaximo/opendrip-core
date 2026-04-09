@@ -14,16 +14,13 @@ def on_worker_init(**kwargs):
 
         sentry_sdk.init(dsn=settings.sentry_dsn, traces_sample_rate=0.1)
 
-    # Restore circuit breaker gauge state from Redis so the Prometheus
-    # metric reflects reality after a worker restart.
     try:
-        import redis as redis_lib
-
         from opendrip.metrics import CIRCUIT_BREAKER_STATE
+        from opendrip.redis import get_redis
 
-        r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
-        for key in r.scan_iter("cb:opened:*"):
-            exchange = key.split(":")[-1]
+        r = get_redis()
+        for key in r.scan_iter("cb:exchange:*:opened"):
+            exchange = key.split(":")[2]
             CIRCUIT_BREAKER_STATE.labels(exchange=exchange).set(1)
     except Exception:
         pass  # Non-critical — gauge will correct itself on next transition

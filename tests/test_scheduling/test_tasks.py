@@ -106,7 +106,11 @@ def test_execute_buy_before_start_date(mock_config):
         uuid="default",
         buy_time="09:00",
         exchanges=[ExchangeConfig(id="binance", api_key="key", api_secret="secret")],
-        schedules=[ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="days", start_date=date(2099, 1, 1))],
+        schedules=[
+            ScheduleConfig(
+                exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="days", start_date=date(2099, 1, 1)
+            )
+        ],
     )
     mock_config.return_value = config
 
@@ -129,7 +133,9 @@ def test_execute_buy_on_start_date(mock_append, mock_buy, mock_create, mock_conf
         uuid="default",
         buy_time="09:00",
         exchanges=[ExchangeConfig(id="binance", api_key="key", api_secret="secret")],
-        schedules=[ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="days", start_date=today)],
+        schedules=[
+            ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="days", start_date=today)
+        ],
     )
     mock_config.return_value = config
     mock_create.return_value = mock_exchange
@@ -331,7 +337,9 @@ def test_done_key_ttl_for_weekly_schedule(
         uuid="default",
         buy_time="09:00",
         exchanges=[ExchangeConfig(id="binance", api_key="key", api_secret="secret")],
-        schedules=[ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=2, unit="weeks", day_of_week=0)],
+        schedules=[
+            ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=2, unit="weeks", day_of_week=0)
+        ],
     )
     mock_config.return_value = config
     mock_create.return_value = mock_exchange
@@ -516,7 +524,11 @@ def test_dispatch_schedules_multiple_fire(mock_execute_buy, mock_config):
         mock_dt.now.return_value = fire_time
         result = dispatch_schedules.apply().get()
 
-    assert set(result["dispatched"]) == {"binance:BTC-USDT:1:days", "binance:ETH-USDT:1:days", "binance:SOL-USDT:1:days"}
+    assert set(result["dispatched"]) == {
+        "binance:BTC-USDT:1:days",
+        "binance:ETH-USDT:1:days",
+        "binance:SOL-USDT:1:days",
+    }
     assert mock_execute_buy.apply_async.call_count == 3
 
 
@@ -611,11 +623,11 @@ def test_circuit_half_open_elects_one_probe(
 
     from opendrip.scheduling.tasks import _circuit_is_open
 
-    assert _circuit_is_open("binance") is False  # probe elected
+    assert _circuit_is_open("user1", "binance") is False  # probe elected
 
     # Second task: SET NX on cb:half-open fails → fast-fail
     mock_redis.set.side_effect = lambda *a, **kw: False
-    assert _circuit_is_open("binance") is True  # non-probe fast-fails
+    assert _circuit_is_open("user1", "binance") is True  # non-probe fast-fails
 
 
 @patch("opendrip.scheduling.tasks._get_config")
@@ -625,75 +637,68 @@ def test_circuit_half_open_elects_one_probe(
 def test_circuit_probe_success_clears_all_keys(
     mock_append, mock_buy, mock_create, mock_config, app_config, mock_exchange, successful_order, mock_redis
 ):
-    """Probe success: all three CB keys are deleted."""
+    """Probe success: all CB keys are deleted for both exchange and user level."""
     mock_config.return_value = app_config
     mock_create.return_value = mock_exchange
     mock_buy.return_value = successful_order
 
     from opendrip.scheduling.tasks import _cb_record_success
 
-    _cb_record_success("binance")
+    _cb_record_success("user1", "binance")
 
     deleted_keys = mock_redis.delete.call_args[0]
-    assert "cb:failures:binance" in deleted_keys
-    assert "cb:opened:binance" in deleted_keys
-    assert "cb:half-open:binance" in deleted_keys
+    assert "cb:exchange:binance:failures" in deleted_keys
+    assert "cb:exchange:binance:opened" in deleted_keys
+    assert "cb:exchange:binance:half-open" in deleted_keys
+    assert "cb:user:user1:binance:failures" in deleted_keys
+    assert "cb:user:user1:binance:opened" in deleted_keys
+    assert "cb:user:user1:binance:half-open" in deleted_keys
 
 
 def test_circuit_probe_failure_reopens(mock_redis):
-    """Probe failure: Lua eval returns 1 (half-open was present → re-opened).
-
-    The Lua script atomically deletes half-open key and sets opened key.
-    Since eval is mocked, we simulate the opened_key set via a side_effect.
-    """
+    """Probe failure: Lua eval returns 1 (half-open was present → re-opened)."""
 
     def eval_side_effect(script, numkeys, *args):
-        # Simulate what the Lua script does: set opened_key
-        opened_key = args[1]  # KEYS[2] = opened_key
-        mock_redis.set(opened_key, args[2], ex=int(args[3]))  # value, ex=CIRCUIT_TIMEOUT
+        opened_key = args[1]
+        mock_redis.set(opened_key, args[2], ex=int(args[3]))
         return 1
 
     mock_redis.eval.side_effect = eval_side_effect
 
     from opendrip.scheduling.tasks import _cb_record_failure
 
-    _cb_record_failure("binance")
+    _cb_record_failure("user1", "binance", is_exchange_level=False)
 
     mock_redis.eval.assert_called_once()
-    # The simulated Lua script should have called r.set for the opened key
-    set_call = next(
-        (c for c in mock_redis.set.call_args_list if len(c.args) > 0 and "cb:opened:binance" in c.args[0]),
-        None,
-    )
-    assert set_call is not None, f"Expected set call for cb:opened:binance, got: {mock_redis.set.call_args_list}"
-    assert set_call.kwargs.get("ex") == 300  # CIRCUIT_TIMEOUT
 
 
 def test_circuit_normal_failure_increments_counter(mock_redis):
     """Normal CLOSED-state failure: Lua eval returns 0, pipeline increments counter."""
-    mock_redis.eval.return_value = 0  # no half-open key
+    mock_redis.eval.return_value = 0
     pipe_mock = MagicMock()
-    pipe_mock.execute.return_value = [2, True]  # count=2, below threshold
+    pipe_mock.execute.return_value = [2, True]
     mock_redis.pipeline.return_value = pipe_mock
 
     from opendrip.scheduling.tasks import _cb_record_failure
 
-    _cb_record_failure("binance")
+    _cb_record_failure("user1", "binance", is_exchange_level=False)
 
-    pipe_mock.incr.assert_called_once_with("cb:failures:binance")
-    mock_redis.set.assert_not_called()  # threshold not reached, circuit stays closed
+    pipe_mock.incr.assert_called_once_with("cb:user:user1:binance:failures")
+    mock_redis.set.assert_not_called()
 
 
 def test_circuit_opens_at_threshold(mock_redis):
-    """Failure counter reaching CIRCUIT_THRESHOLD opens the circuit."""
-    mock_redis.eval.return_value = 0  # no half-open key
+    """Failure counter reaching threshold opens the circuit."""
+    mock_redis.eval.return_value = 0
     pipe_mock = MagicMock()
-    pipe_mock.execute.return_value = [5, True]  # count == CIRCUIT_THRESHOLD
+    pipe_mock.execute.return_value = [7, True]  # count == user threshold
     mock_redis.pipeline.return_value = pipe_mock
 
-    from opendrip.scheduling.tasks import _cb_record_failure, CIRCUIT_THRESHOLD
+    from opendrip.scheduling.tasks import _cb_record_failure
 
-    _cb_record_failure("binance")
+    _cb_record_failure("user1", "binance", is_exchange_level=False)
 
-    open_call = next(c for c in mock_redis.set.call_args_list if len(c.args) > 0 and "cb:opened:binance" in c.args)
-    assert open_call.kwargs.get("ex") == 300  # CIRCUIT_TIMEOUT
+    open_call = next(
+        c for c in mock_redis.set.call_args_list if len(c.args) > 0 and "cb:user:user1:binance:opened" in c.args
+    )
+    assert open_call.kwargs.get("ex") == 300

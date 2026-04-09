@@ -1,13 +1,11 @@
 import json
-import threading
 import time
 
 import ccxt
-import redis as redis_lib
 import structlog
 
-from opendrip.config.settings import settings
 from opendrip.crypto.credentials import decrypt
+from opendrip.redis import get_redis
 
 logger = structlog.get_logger()
 
@@ -23,24 +21,6 @@ MARKETS_NOTIFY_CHANNEL = "markets:notify"  # Redis list for BLPOP notification
 #   markets:stale:{exchange}:{mode}  — long-lived backup, TTL=7d, written on every
 #                                      successful load; never used for normal reads
 #   markets:lock:{exchange}:{mode}   — SET NX mutex for stampede prevention
-_redis_client: redis_lib.Redis | None = None
-_redis_lock = threading.Lock()
-
-
-def _get_redis() -> redis_lib.Redis:
-    global _redis_client
-    if _redis_client is None:
-        with _redis_lock:
-            if _redis_client is None:
-                max_conn = settings.redis_max_connections
-                if max_conn <= 0:
-                    max_conn = max(settings.worker_concurrency * 6, 24)
-                _redis_client = redis_lib.Redis.from_url(
-                    settings.redis_url,
-                    decode_responses=True,
-                    max_connections=max_conn,
-                )
-    return _redis_client
 
 
 def _get_markets(exchange_name: str, exchange_class) -> dict:
@@ -60,7 +40,7 @@ def _get_markets(exchange_name: str, exchange_class) -> dict:
 
     On lock timeout: fall back to stale data if available, otherwise raise.
     """
-    r = _get_redis()
+    r = get_redis()
     cache_key = f"markets:{exchange_name}"
     stale_key = f"markets:stale:{exchange_name}"
     lock_key = f"markets:lock:{exchange_name}"

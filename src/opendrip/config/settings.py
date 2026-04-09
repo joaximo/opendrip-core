@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     user_id: str = "default"  # Fallback for self-hosted; SaaS should override via env
     config_path: str = "config.json"
     config_hot_reload: bool = True  # Set False in Docker (config.json is :ro)
+    circuit_breaker_exchange_threshold: int = 5  # Failures before opening exchange-level circuit
+    circuit_breaker_user_threshold: int = 7  # Failures before opening user-level circuit
+    circuit_breaker_timeout: int = 300  # Seconds before attempting half-open
 
     @field_validator("redis_broker_url", mode="after")
     @classmethod

@@ -2,7 +2,6 @@ import time
 from datetime import datetime, timezone
 
 import ccxt
-import redis
 import structlog
 from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
@@ -21,6 +20,7 @@ from opendrip.metrics import (
     CIRCUIT_BREAKER_STATE,
     HISTORY_WRITE_FAILED,
 )
+from opendrip.redis import get_redis
 from opendrip.scheduling.app import celery_app
 
 logger = structlog.get_logger()
@@ -34,15 +34,12 @@ _config = None
 _config_mtime = None
 _config_lock = threading.RLock()
 _config_index = {}  # (hour, minute) -> [schedule indices]
-_redis = None
-_redis_lock = threading.Lock()
 
 DLQ_QUEUE = "buys.dlq"
 
 # Slot-based idempotency constants
 SLOT_CLAIM_TTL = 180  # seconds — claim lock covers execution window + small delays
 CIRCUIT_TIMEOUT = 300  # seconds — circuit breaker stays open for 5 minutes
-CIRCUIT_THRESHOLD = 5  # consecutive failures to trip the circuit
 HALF_OPEN_TTL = 60  # seconds — probe lock in half-open state
 
 
@@ -177,20 +174,9 @@ def _send_to_dlq(task: Task, exchange_name: str, error: str, reason: str) -> Non
     )
 
 
-def _get_redis() -> redis.Redis:
-    global _redis
-    if _redis is None:
-        with _redis_lock:
-            if _redis is None:
-                max_conn = settings.redis_max_connections
-                if max_conn <= 0:
-                    max_conn = max(settings.worker_concurrency * 6, 24)
-                _redis = redis.Redis.from_url(
-                    settings.redis_url,
-                    decode_responses=True,
-                    max_connections=max_conn,
-                )
-    return _redis
+def _get_redis():
+    """Get Redis client from shared pool."""
+    return get_redis()
 
 
 def _get_config():
@@ -241,48 +227,102 @@ def _get_config():
     return _config
 
 
-def _circuit_is_open(exchange_name: str) -> bool:
-    """Return True if this task should fast-fail (circuit OPEN or HALF-OPEN non-probe).
+def _circuit_is_open(user_id: str, exchange_name: str) -> bool:
+    """Return True if this task should fast-fail.
 
-    In HALF-OPEN state exactly one probe is elected via SET NX on cb:half-open.
-    The probe returns False (allowed through); all other concurrent tasks return True.
+    Hybrid circuit breaker with two levels:
+    1. Exchange-level: trips when exchange is down (affects ALL users)
+    2. User-level: trips when this user's API has issues (affects ONLY this user)
+
+    Check order: exchange-level first, then user-level. Both must be closed to proceed.
     """
     r = _get_redis()
 
-    # OPEN — cb:opened key is still alive
-    if r.exists(f"cb:opened:{exchange_name}"):
+    if _circuit_is_open_exchange(r, exchange_name):
         return True
 
-    # CLOSED — no failure history at all
-    if not r.exists(f"cb:failures:{exchange_name}"):
+    if _circuit_is_open_user(r, user_id, exchange_name):
+        return True
+
+    return False
+
+
+def _circuit_is_open_exchange(r, exchange_name: str) -> bool:
+    """Check exchange-level circuit breaker."""
+    if r.exists(f"cb:exchange:{exchange_name}:opened"):
+        return True
+
+    if not r.exists(f"cb:exchange:{exchange_name}:failures"):
         return False
 
-    # HALF-OPEN — cb:opened expired but failures record still exists.
-    # Elect exactly one probe via atomic SET NX.
-    is_probe = r.set(f"cb:half-open:{exchange_name}", "1", nx=True, ex=HALF_OPEN_TTL)
+    is_probe = r.set(f"cb:exchange:{exchange_name}:half-open", "1", nx=True, ex=HALF_OPEN_TTL)
     if is_probe:
-        logger.info("circuit_half_open_probe", exchange=exchange_name)
-        return False  # this task is the designated probe — allow through
-    return True  # another probe is already running — fast-fail
+        logger.info("circuit_exchange_half_open_probe", exchange=exchange_name)
+        return False
+    return True
 
 
-def _cb_record_failure(exchange_name: str) -> None:
-    """Record a transient failure.
+def _circuit_is_open_user(r, user_id: str, exchange_name: str) -> bool:
+    """Check user-level circuit breaker for this specific user+exchange."""
+    if r.exists(f"cb:user:{user_id}:{exchange_name}:opened"):
+        return True
 
-    In HALF-OPEN state (probe failed): re-opens the circuit immediately and
-    clears the probe lock so a future probe can be elected after the next timeout.
+    if not r.exists(f"cb:user:{user_id}:{exchange_name}:failures"):
+        return False
 
-    In CLOSED state: increments the failure counter and opens the circuit if the
-    threshold is reached.
-    """
+    is_probe = r.set(f"cb:user:{user_id}:{exchange_name}:half-open", "1", nx=True, ex=HALF_OPEN_TTL)
+    if is_probe:
+        logger.info("circuit_user_half_open_probe", user_id=user_id, exchange=exchange_name)
+        return False
+    return True
+
+
+def _is_exchange_level_error(exc: Exception) -> bool:
+    """Classify error as exchange-level (affects all users) vs user-level (affects only this user)."""
+    return isinstance(exc, (ccxt.ExchangeNotAvailable, ccxt.NetworkError))
+
+
+def _cb_record_failure(user_id: str, exchange_name: str, is_exchange_level: bool) -> None:
+    """Record a failure at either exchange-level or user-level."""
     r = _get_redis()
+    threshold = (
+        settings.circuit_breaker_exchange_threshold if is_exchange_level else settings.circuit_breaker_user_threshold
+    )
 
-    # Probe failure — re-open immediately without touching the counter.
-    # Use a Lua script to atomically check-and-delete the half-open key
-    # and set the opened key, preventing a TOCTOU race where two tasks
-    # both see the half-open key and both attempt to re-open.
-    half_open_key = f"cb:half-open:{exchange_name}"
-    opened_key = f"cb:opened:{exchange_name}"
+    if is_exchange_level:
+        _cb_record_failure_at_level(
+            r,
+            f"cb:exchange:{exchange_name}:half-open",
+            f"cb:exchange:{exchange_name}:opened",
+            f"cb:exchange:{exchange_name}:failures",
+            exchange_name,
+            threshold,
+            "exchange",
+        )
+    else:
+        _cb_record_failure_at_level(
+            r,
+            f"cb:user:{user_id}:{exchange_name}:half-open",
+            f"cb:user:{user_id}:{exchange_name}:opened",
+            f"cb:user:{user_id}:{exchange_name}:failures",
+            exchange_name,
+            threshold,
+            "user",
+            user_id=user_id,
+        )
+
+
+def _cb_record_failure_at_level(
+    r,
+    half_open_key: str,
+    opened_key: str,
+    failures_key: str,
+    exchange_name: str,
+    threshold: int,
+    level: str,
+    user_id: str = None,
+) -> None:
+    """Record failure at a specific circuit breaker level."""
     lua_probe = """
     if redis.call('exists', KEYS[1]) == 1 then
         redis.call('del', KEYS[1])
@@ -294,28 +334,35 @@ def _cb_record_failure(exchange_name: str) -> None:
     is_probe = r.eval(lua_probe, 2, half_open_key, opened_key, str(time.time()), CIRCUIT_TIMEOUT)
     if is_probe:
         CIRCUIT_BREAKER_STATE.labels(exchange=exchange_name).set(1)
-        logger.warning("circuit_reopened_after_probe", exchange=exchange_name)
+        log_kwargs = {"exchange": exchange_name}
+        if user_id:
+            log_kwargs["user_id"] = user_id
+        logger.warning(f"circuit_{level}_reopened_after_probe", **log_kwargs)
         return
 
-    # Normal failure in CLOSED state
-    failures_key = f"cb:failures:{exchange_name}"
     pipe = r.pipeline()
     pipe.incr(failures_key)
-    pipe.expire(failures_key, CIRCUIT_TIMEOUT * 2)  # must outlive cb:opened for half-open detection
+    pipe.expire(failures_key, CIRCUIT_TIMEOUT * 2)
     count, _ = pipe.execute()
-    if count >= CIRCUIT_THRESHOLD:
-        r.set(f"cb:opened:{exchange_name}", str(time.time()), ex=CIRCUIT_TIMEOUT)
+    if count >= threshold:
+        r.set(opened_key, str(time.time()), ex=CIRCUIT_TIMEOUT)
         CIRCUIT_BREAKER_STATE.labels(exchange=exchange_name).set(1)
-        logger.warning("circuit_opened", exchange=exchange_name, failures=count)
+        log_kwargs = {"exchange": exchange_name, "failures": count}
+        if user_id:
+            log_kwargs["user_id"] = user_id
+        logger.warning(f"circuit_{level}_opened", **log_kwargs)
 
 
-def _cb_record_success(exchange_name: str) -> None:
-    """Reset the circuit breaker after a successful order (including probe success)."""
+def _cb_record_success(user_id: str, exchange_name: str) -> None:
+    """Reset both exchange-level and user-level circuit breakers."""
     r = _get_redis()
     r.delete(
-        f"cb:failures:{exchange_name}",
-        f"cb:opened:{exchange_name}",
-        f"cb:half-open:{exchange_name}",
+        f"cb:exchange:{exchange_name}:failures",
+        f"cb:exchange:{exchange_name}:opened",
+        f"cb:exchange:{exchange_name}:half-open",
+        f"cb:user:{user_id}:{exchange_name}:failures",
+        f"cb:user:{user_id}:{exchange_name}:opened",
+        f"cb:user:{user_id}:{exchange_name}:half-open",
     )
     CIRCUIT_BREAKER_STATE.labels(exchange=exchange_name).set(0)
 
@@ -460,17 +507,17 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         log.info("slot_claimed_skip", key=claim_key)
         return {"status": "skipped", "reason": "slot already claimed by another worker"}
 
-    # Circuit breaker — fast-fail if this exchange is known to be down
-    if _circuit_is_open(exchange_conf.id):
+    # Circuit breaker — fast-fail if this exchange is known to be down or user has issues
+    if _circuit_is_open(user_id, exchange_conf.id):
         r.delete(claim_key)
-        log.warning("circuit_open_skip", exchange=exchange_conf.id)
+        log.warning("circuit_open_skip", exchange=exchange_conf.id, user_id=user_id)
         _record_execution(
             user_id,
             schedule_name,
             exchange_conf.id,
             schedule,
             status="skipped",
-            error="circuit open — exchange unavailable",
+            error="circuit open — exchange or user unavailable",
         )
         BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="skipped").inc()
         return {"status": "skipped", "reason": f"circuit open for {exchange_conf.id}"}
@@ -483,7 +530,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             order, order_submitted = _execute_order(exchange_conf, schedule, log)
 
         log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
-        _cb_record_success(exchange_conf.id)
+        _cb_record_success(user_id, exchange_conf.id)
 
         r.set(done_key, "1", ex=done_ttl)
         r.delete(claim_key)
@@ -494,10 +541,8 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         return {"status": "success", "order_id": order.get("id")}
 
     except ccxt.RateLimitExceeded as exc:
-        # Exchange is actively throttling — back off aggressively (300s, 600s, 600s).
-        # If the order was already submitted, keep the claim to prevent a duplicate
-        # buy on retry. The order may have reached the exchange despite the rate limit.
-        _cb_record_failure(exchange_conf.id)
+        # User-level: this user's API key is hitting rate limit
+        _cb_record_failure(user_id, exchange_conf.id, is_exchange_level=False)
         if not order_submitted:
             r.delete(claim_key)
         if self.request.retries < self.max_retries:
@@ -516,13 +561,34 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 error=f"Max retries exceeded (rate limited): {exc}",
             )
             _send_to_dlq(self, exchange_conf.id, str(exc), "rate_limit_max_retries")
-            return {"status": "failed", "reason": f"max retries exceeded (rate limited): {exc}"}
+            return {"status": "failed", "reason": "max retries exceeded (rate limited)"}
+
+    except ccxt.AuthenticationError:
+        # User-level: user's credentials are invalid
+        _cb_record_failure(user_id, exchange_conf.id, is_exchange_level=False)
+        r.delete(claim_key)
+        log.error("authentication_failed", exchange=exchange_conf.id, user_id=user_id)
+        _record_execution(
+            user_id,
+            schedule_name,
+            exchange_conf.id,
+            schedule,
+            status="failed",
+            error="Authentication failed — check API keys",
+        )
+        return {"status": "failed", "reason": "authentication error — check API keys"}
+
+    except ccxt.InsufficientFunds as exc:
+        # User-level: user's account has insufficient funds
+        _cb_record_failure(user_id, exchange_conf.id, is_exchange_level=False)
+        log.error("insufficient_funds", error=str(exc), user_id=user_id)
+        _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="failed", error=str(exc))
+        r.delete(claim_key)
+        return {"status": "failed", "reason": str(exc)}
 
     except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as exc:
-        # Transient network/availability errors — shorter backoff (60s, 120s, 240s).
-        # If the order was already submitted, keep the claim to prevent a duplicate
-        # buy on retry. The order may have reached the exchange despite the error.
-        _cb_record_failure(exchange_conf.id)
+        # Exchange-level: exchange is down or network issues
+        _cb_record_failure(user_id, exchange_conf.id, is_exchange_level=True)
         if not order_submitted:
             r.delete(claim_key)
         if self.request.retries < self.max_retries:
@@ -541,27 +607,6 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             )
             _send_to_dlq(self, exchange_conf.id, str(exc), "transient_error_max_retries")
             return {"status": "failed", "reason": f"max retries exceeded: {exc}"}
-
-    except ccxt.InsufficientFunds as exc:
-        log.error("insufficient_funds", error=str(exc))
-        _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="failed", error=str(exc))
-        r.delete(claim_key)
-        return {"status": "failed", "reason": str(exc)}
-
-    except ccxt.AuthenticationError:
-        # Do not log str(exc) — some exchanges echo request headers in auth errors,
-        # which may contain the API key.
-        log.error("authentication_failed", exchange=exchange_conf.id)
-        _record_execution(
-            user_id,
-            schedule_name,
-            exchange_conf.id,
-            schedule,
-            status="failed",
-            error="Authentication failed — check API keys",
-        )
-        r.delete(claim_key)
-        return {"status": "failed", "reason": "authentication error — check API keys"}
 
     except (ccxt.ExchangeError, ccxt.BaseError) as exc:
         log.error("exchange_error", error=str(exc))

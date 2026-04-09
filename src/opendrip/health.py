@@ -3,15 +3,12 @@ import threading
 import time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-import redis
 import structlog
 
 from opendrip.config.settings import settings
+from opendrip.redis import get_redis
 
 logger = structlog.get_logger()
-
-_redis_clients: dict[str, redis.Redis] = {}
-_redis_lock = threading.Lock()
 
 # Cache health check results to avoid pinging Redis on every scrape.
 # Prometheus typically scrapes every 10-15s; a 5s cache halves Redis load.
@@ -24,18 +21,6 @@ _health_cache_lock = threading.Lock()
 METRICS_CACHE_TTL = 10  # seconds
 _metrics_cache = {"data": None, "timestamp": 0.0}
 _metrics_cache_lock = threading.Lock()
-
-
-def _get_redis(url: str) -> redis.Redis:
-    if url not in _redis_clients:
-        with _redis_lock:
-            if url not in _redis_clients:  # double-checked locking
-                _redis_clients[url] = redis.Redis.from_url(
-                    url,
-                    decode_responses=True,
-                    max_connections=10,
-                )
-    return _redis_clients[url]
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -64,20 +49,21 @@ class HealthHandler(BaseHTTPRequestHandler):
 
         # Check application Redis (state store)
         try:
-            _get_redis(settings.redis_url).ping()
+            get_redis().ping()
             checks["redis"] = "ok"
         except Exception as e:
-            _redis_clients.pop(settings.redis_url, None)
             checks["redis"] = str(e)
             healthy = False
 
         # Check broker Redis (only if it's a different instance)
         if settings.redis_broker_url != settings.redis_url:
             try:
-                _get_redis(settings.redis_broker_url).ping()
+                from opendrip.redis import RedisClient
+
+                broker_client = RedisClient().client
+                broker_client.ping()
                 checks["redis_broker"] = "ok"
             except Exception as e:
-                _redis_clients.pop(settings.redis_broker_url, None)
                 checks["redis_broker"] = str(e)
                 healthy = False
 
