@@ -14,6 +14,15 @@ def on_worker_init(**kwargs):
 
         sentry_sdk.init(dsn=settings.sentry_dsn, traces_sample_rate=0.1)
 
+    # Ensure adapters are initialized before any task runs.
+    # If opendrip-saas (or any custom startup) already called
+    # adapters.configure(), this is a no-op (lazy init is skipped).
+    # For self-hosted deployments, this registers the file-based defaults.
+    from opendrip.adapters import get_config_provider, get_history_writer, get_user_source
+    get_config_provider()
+    get_history_writer()
+    get_user_source()
+
     try:
         from opendrip.metrics import CIRCUIT_BREAKER_STATE
         from opendrip.redis import get_redis

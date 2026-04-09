@@ -6,12 +6,10 @@ import structlog
 from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
 
-from opendrip.config.json_config import load_config
 from opendrip.config.models import AppConfig, ExchangeConfig, ScheduleConfig
 from opendrip.config.settings import settings
 from opendrip.crypto.exchange import create_exchange
 from opendrip.crypto.order import place_market_buy
-from opendrip.history.writer import append_execution
 from opendrip.metrics import (
     BUY_TOTAL,
     BUY_DURATION_SECONDS,
@@ -25,15 +23,23 @@ from opendrip.scheduling.app import celery_app
 
 logger = structlog.get_logger()
 
-import json
 import threading
 
-# Config is loaded once per worker process and reloaded when file changes.
-# Lock guards the reload check against concurrent access (future thread-based workers).
-_config = None
-_config_mtime = None
+# Per-user time-bucket index: {user_id: {(hour, minute): [schedule indices]}}.
+# Built (or rebuilt) by _get_config() each time the adapter returns a config,
+# and used by dispatch_schedules() for O(1) candidate lookup.
 _config_lock = threading.RLock()
-_config_index = {}  # (hour, minute) -> [schedule indices]
+_config_index: dict[str, dict[tuple[int, int], list[int]]] = {}
+
+
+def append_execution(record: dict) -> None:
+    """Route an execution record to the registered HistoryWriter adapter.
+
+    Defined here as a module-level function so that tests can continue to
+    patch 'opendrip.scheduling.tasks.append_execution' without changes.
+    """
+    from opendrip.adapters import get_history_writer
+    get_history_writer().append(record)
 
 DLQ_QUEUE = "buys.dlq"
 
@@ -187,58 +193,22 @@ def _get_redis():
     return get_redis()
 
 
-def _get_config():
-    """Load config from JSON, caching in-process and reloading when the file changes.
+def _get_config(user_id: str | None = None) -> AppConfig:
+    """Load config via the registered ConfigProvider adapter.
 
-    In self-hosted mode the file is read from disk with mtime-based invalidation.
-    In SaaS mode this will be replaced by a DB query with TTL cache.
+    Delegates caching, hot-reload, and error handling to the adapter.
+    FileConfigProvider (the self-hosted default) contains the mtime-based
+    file-watch logic that previously lived here.
+
+    After loading, the per-user time-bucket index is rebuilt if needed so
+    dispatch_schedules() can do O(1) candidate lookups.
     """
-    global _config, _config_mtime, _config_index
-    from pathlib import Path
-
-    if not settings.config_hot_reload:
-        # Docker / read-only config: load once, never check mtime
-        with _config_lock:
-            if _config is None:
-                config_path = Path(settings.config_path)
-                _config = load_config(str(config_path))
-                _config_mtime = None
-                _config_index = _build_time_index(_config)
-                logger.info("config_loaded", path=str(config_path))
-        return _config
-
-    config_path = Path(settings.config_path)
-    try:
-        current_mtime = config_path.stat().st_mtime
-    except FileNotFoundError:
-        current_mtime = None
-
+    from opendrip.adapters import get_config_provider
+    uid = user_id or settings.user_id
+    config = get_config_provider().load(uid)
     with _config_lock:
-        if _config is None or current_mtime != _config_mtime:
-            try:
-                old_buy_time = _config.buy_time if _config else None
-                with open(config_path) as f:
-                    raw = json.load(f)
-                new_config = AppConfig(**raw)
-                # If buy_time wasn't explicitly set in JSON and we had an old value,
-                # preserve it so auto-assigned buy_time doesn't change on every reload.
-                # Use the same raw dict — avoids a second file read and the race where
-                # a deploy tool could modify the file between two reads.
-                if old_buy_time is not None and raw.get("buy_time") is None:
-                    new_config.buy_time = old_buy_time
-                _config = new_config
-                _config_mtime = current_mtime
-                _config_index = _build_time_index(_config)
-                logger.info("config_loaded", path=str(config_path), mtime=current_mtime)
-            except Exception:
-                if _config is None:
-                    # No previous config to fall back to — propagate so the task
-                    # fails cleanly with a clear error rather than crashing callers
-                    # with AttributeError when they access None.schedules.
-                    raise
-                logger.exception("config_reload_failed", path=str(config_path))
-                # Keep last known good config — better than crashing in-flight tasks
-    return _config
+        _config_index[uid] = _build_time_index(config)
+    return config
 
 
 def _circuit_is_open(user_id: str, exchange_name: str) -> bool:
@@ -410,12 +380,18 @@ DISPATCH_LOCK_TTL = 55  # seconds — less than the 60s beat interval
 def dispatch_schedules(self: Task) -> dict:
     """
     Dispatcher task — fires every minute via Celery Beat.
-    Reads config and enqueues execute_buy for each schedule
-    that should fire in the current minute.
-    """
-    from opendrip.scheduling.beat import should_fire
 
-    config = _get_config()
+    Asks the ActiveUserSource adapter for the users that have schedules due
+    this minute, then enqueues execute_buy for each matching schedule.
+
+    Self-hosted: ActiveUserSource returns [settings.user_id] — the loop runs
+    once and behaviour is identical to the previous single-user implementation.
+    SaaS: ActiveUserSource returns all users with schedules due this tick.
+    Each user is isolated: a failure loading one user's config does not
+    prevent other users from being dispatched.
+    """
+    from opendrip.adapters import get_user_source
+    from opendrip.scheduling.beat import should_fire
 
     # Use Beat's intended ETA as the reference time, not the wall clock.
     # If the dispatcher sits in the queue under load and executes late, wall
@@ -426,61 +402,73 @@ def dispatch_schedules(self: Task) -> dict:
 
     # If eta is stale (>60s in the past), fall back to wall clock to avoid
     # evaluating schedules against a minute that has already passed.
-    # 60s is more lenient than Beat's 60s interval, giving room for
-    # worker queue delays while still catching minute-granularity schedules.
     if self.request.eta is not None:
         drift = (now - datetime.now(timezone.utc)).total_seconds()
         if drift < -60:
             now = datetime.now(timezone.utc)
 
-    user_id = settings.user_id
-    dispatched = []
-
-    # Distributed dispatch lock: prevent overlapping ticks from enqueuing
-    # duplicate tasks for the same schedule in the same minute.
-    r = _get_redis()
-    minute_key = now.strftime("%Y-%m-%dT%H:%M")
-    dispatch_lock = f"dispatch:{user_id}:{minute_key}"
-    if not r.set(dispatch_lock, "1", nx=True, ex=DISPATCH_LOCK_TTL):
-        logger.info("dispatch_lock_skip", minute=minute_key)
-        return {"dispatched": [], "reason": "another tick is already running"}
-
     DISPATCH_TOTAL.inc()
     scheduled_at = now.isoformat()
-    exchanges_by_id = {ec.id: ec for ec in config.exchanges}
+    minute_key = now.strftime("%Y-%m-%dT%H:%M")
+    r = _get_redis()
 
-    # Use time-bucket index to get candidate schedules (O(1) lookup vs O(n) scan)
-    # For SaaS, this would be: db.get_schedules_for_minute(now.hour, now.minute)
-    # If index is empty (e.g., in tests without config_hot_reload), fall back to iterating all.
-    if _config_index:
-        candidate_indices = _config_index.get((now.hour, now.minute), [])
-    else:
-        candidate_indices = list(range(len(config.schedules)))
+    user_ids = get_user_source().get_active_users(now.hour, now.minute)
+    all_dispatched: dict[str, list[str]] = {}
 
-    for idx in candidate_indices:
-        schedule = config.schedules[idx]
-        schedule_key = schedule.key
+    for user_id in user_ids:
         try:
-            if should_fire(schedule, now, config.buy_time):
-                exchange_conf = exchanges_by_id.get(schedule.exchange_id)
-                if exchange_conf is None:
-                    logger.error("dispatcher_exchange_not_found", schedule=schedule_key, exchange=schedule.exchange_id)
-                    continue
-                execute_buy.apply_async(
-                    args=[user_id, schedule_key, scheduled_at],
-                    queue=f"buys.{exchange_conf.id}",
-                )
-                dispatched.append(schedule_key)
-                DISPATCH_SCHEDULES_FIRED.labels(
-                    exchange=exchange_conf.id,
-                    frequency_type=schedule.unit if schedule.unit else "days_of_week",
-                ).inc()
+            config = _get_config(user_id)
         except Exception:
-            logger.exception("dispatcher_schedule_error", schedule=schedule_key)
+            logger.exception("dispatcher_config_error", user_id=user_id)
             continue
 
-    logger.info("dispatcher_tick", dispatched=dispatched, count=len(dispatched))
-    return {"dispatched": dispatched}
+        # Distributed dispatch lock: prevent overlapping ticks from enqueuing
+        # duplicate tasks for the same user in the same minute.
+        dispatch_lock = f"dispatch:{user_id}:{minute_key}"
+        if not r.set(dispatch_lock, "1", nx=True, ex=DISPATCH_LOCK_TTL):
+            logger.info("dispatch_lock_skip", user_id=user_id, minute=minute_key)
+            continue
+
+        exchanges_by_id = {ec.id: ec for ec in config.exchanges}
+
+        # Use time-bucket index for O(1) candidate lookup. Index is keyed by
+        # user_id and populated by _get_config(). Fall back to full scan if
+        # the index is missing (e.g. first call before index is built).
+        user_index = _config_index.get(user_id, {})
+        candidate_indices = user_index.get((now.hour, now.minute)) or list(range(len(config.schedules)))
+
+        dispatched: list[str] = []
+        for idx in candidate_indices:
+            schedule = config.schedules[idx]
+            schedule_key = schedule.key
+            try:
+                if should_fire(schedule, now, config.buy_time):
+                    exchange_conf = exchanges_by_id.get(schedule.exchange_id)
+                    if exchange_conf is None:
+                        logger.error(
+                            "dispatcher_exchange_not_found",
+                            user_id=user_id,
+                            schedule=schedule_key,
+                            exchange=schedule.exchange_id,
+                        )
+                        continue
+                    execute_buy.apply_async(
+                        args=[user_id, schedule_key, scheduled_at],
+                        queue=f"buys.{exchange_conf.id}",
+                    )
+                    dispatched.append(schedule_key)
+                    DISPATCH_SCHEDULES_FIRED.labels(
+                        exchange=exchange_conf.id,
+                        frequency_type=schedule.unit if schedule.unit else "days_of_week",
+                    ).inc()
+            except Exception:
+                logger.exception("dispatcher_schedule_error", user_id=user_id, schedule=schedule_key)
+                continue
+
+        logger.info("dispatcher_tick", user_id=user_id, dispatched=dispatched, count=len(dispatched))
+        all_dispatched[user_id] = dispatched
+
+    return {"dispatched": all_dispatched}
 
 
 @celery_app.task(

@@ -479,7 +479,7 @@ def test_dispatch_schedules_enqueues_matching(mock_execute_buy, mock_config, app
         mock_dt.now.return_value = fire_time
         result = dispatch_schedules.apply().get()
 
-    assert result["dispatched"] == [SCHEDULE_KEY]
+    assert result["dispatched"]["default"] == [SCHEDULE_KEY]
     mock_execute_buy.apply_async.assert_called_once_with(
         args=["default", SCHEDULE_KEY, fire_time.isoformat()],
         queue="buys.binance",
@@ -498,7 +498,7 @@ def test_dispatch_schedules_skips_non_matching(mock_execute_buy, mock_config, ap
         mock_dt.now.return_value = wrong_time
         result = dispatch_schedules.apply().get()
 
-    assert result["dispatched"] == []
+    assert result["dispatched"].get("default", []) == []
     mock_execute_buy.apply_async.assert_not_called()
 
 
@@ -524,7 +524,7 @@ def test_dispatch_schedules_multiple_fire(mock_execute_buy, mock_config):
         mock_dt.now.return_value = fire_time
         result = dispatch_schedules.apply().get()
 
-    assert set(result["dispatched"]) == {
+    assert set(result["dispatched"]["default"]) == {
         "binance:BTC-USDT:1:days",
         "binance:ETH-USDT:1:days",
         "binance:SOL-USDT:1:days",
@@ -541,7 +541,7 @@ def test_dispatch_schedules_empty_config(mock_execute_buy, mock_config):
 
     result = dispatch_schedules.apply().get()
 
-    assert result["dispatched"] == []
+    assert result["dispatched"].get("default", []) == []
     mock_execute_buy.apply_async.assert_not_called()
 
 
@@ -570,7 +570,7 @@ def test_dispatch_uses_eta_not_wall_clock(mock_execute_buy, mock_config, app_con
         result = task_func(mock_self)
 
     # Should have fired based on eta (09:00), not wall clock (09:01)
-    assert result["dispatched"] == [SCHEDULE_KEY]
+    assert result["dispatched"]["default"] == [SCHEDULE_KEY]
     mock_execute_buy.apply_async.assert_called_once()
 
 

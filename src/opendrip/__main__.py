@@ -64,9 +64,9 @@ def main():
 
 def _derive_queues() -> str:
     """Build comma-separated queue list from config: dispatcher + buys.<exchange> + DLQ."""
-    from opendrip.config.json_config import load_config
+    from opendrip.adapters import get_config_provider
 
-    config = load_config(settings.config_path)
+    config = get_config_provider().load(settings.user_id)
     exchange_names = sorted({ec.id for ec in config.exchanges})
     buy_queues = [f"buys.{name}" for name in exchange_names]
     return ",".join(["dispatcher", "buys.dlq"] + buy_queues)
@@ -74,6 +74,13 @@ def _derive_queues() -> str:
 
 def _start_beat():
     """Start Celery Beat with the static dispatcher schedule."""
+    # Ensure adapters are initialized before Beat starts firing tasks.
+    # If opendrip-saas already called adapters.configure(), this is a no-op.
+    from opendrip.adapters import get_config_provider, get_history_writer, get_user_source
+    get_config_provider()
+    get_history_writer()
+    get_user_source()
+
     from opendrip.scheduling.app import celery_app
     from opendrip.scheduling.beat import BEAT_SCHEDULE
 
