@@ -496,7 +496,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     log = logger.bind(user_id=user_id, schedule=schedule_name, task_id=self.request.id)
     log.info("execute_buy_started")
 
-    config = _get_config()
+    config = _get_config(user_id)
 
     # Load schedule and exchange config
     result = _load_schedule_and_exchange(config, schedule_name)
