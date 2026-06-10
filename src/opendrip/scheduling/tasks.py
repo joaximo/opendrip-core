@@ -554,7 +554,10 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         r.set(done_key, "1", ex=done_ttl)
         r.delete(claim_key)
 
-        _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="success", order=order)
+        _record_execution(
+            user_id, schedule_name, exchange_conf.id, schedule,
+            status="success", order=order, scheduled_at=scheduled_at,
+        )
         BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="success").inc()
 
         return {"status": "success", "order_id": order.get("id")}
@@ -689,8 +692,34 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         return {"status": "failed", "reason": str(exc)}
 
 
+# A drip is considered "on time" when it fires within this window of its
+# scheduled instant. Read by web /api/analytics to drive the Drip Streak card.
+ON_TIME_WINDOW_SECONDS = 300
+
+
+def _compute_was_on_time(status: str, scheduled_at: str | None, executed_at_iso: str) -> bool:
+    """True iff a successful execution fired within ON_TIME_WINDOW_SECONDS of its slot.
+
+    Non-success statuses (failed/skipped/retrying) are always False — only
+    successful fills can count toward a streak.
+    """
+    if status != "success" or not scheduled_at:
+        return False
+    try:
+        sched_dt = datetime.fromisoformat(scheduled_at)
+        exec_dt = datetime.fromisoformat(executed_at_iso)
+        if sched_dt.tzinfo is None:
+            sched_dt = sched_dt.replace(tzinfo=timezone.utc)
+        if exec_dt.tzinfo is None:
+            exec_dt = exec_dt.replace(tzinfo=timezone.utc)
+        return abs((exec_dt - sched_dt).total_seconds()) <= ON_TIME_WINDOW_SECONDS
+    except Exception:
+        return False
+
+
 def _record_execution(
-    user_id, schedule_name, exchange_name, schedule, status, error=None, order=None, executed_at=None
+    user_id, schedule_name, exchange_name, schedule, status, error=None, order=None,
+    executed_at=None, scheduled_at=None,
 ):
     """Append execution record to history.jsonl.
 
@@ -703,6 +732,8 @@ def _record_execution(
         fee_percentage = None
         if fee_amount is not None and order and order.get("cost") and order["cost"] > 0:
             fee_percentage = round(fee_amount / order["cost"] * 100, 4)
+
+        executed_at_iso = executed_at or datetime.now(timezone.utc).isoformat()
 
         append_execution(
             {
@@ -720,7 +751,8 @@ def _record_execution(
                 "status": status,
                 "error": error,
                 "order_id": order.get("id") if order else None,
-                "executed_at": executed_at or datetime.now(timezone.utc).isoformat(),
+                "executed_at": executed_at_iso,
+                "was_on_time": _compute_was_on_time(status, scheduled_at, executed_at_iso),
             }
         )
     except Exception:
