@@ -1,0 +1,25 @@
+# Secrets — real deployment config lives here, never commit it.
+# (config.example.json / .env.example are the committed templates.)
+config.json
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# IDE / tooling
+.idea/
+.vscode/
+.serena/
+.claude/settings.local.json
+.code-review-graph/
+opencode.json
+
+# Runtime data
+*.jsonl
+celerybeat-schedule*

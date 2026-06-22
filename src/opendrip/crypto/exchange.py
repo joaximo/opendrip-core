@@ -127,9 +127,12 @@ def create_exchange(
     (load_markets() also sets exchange.markets post-construction). The exchange
     instance is not returned or used until markets are fully populated.
     """
-    exchange_class = getattr(ccxt, exchange_name, None)
-    if exchange_class is None:
+    # Membership check against the official registry BEFORE getattr — prevents
+    # user-supplied names (SaaS mode) from resolving arbitrary ccxt module
+    # attributes that aren't exchange classes.
+    if exchange_name not in SUPPORTED_EXCHANGES:
         raise ValueError(f"Exchange '{exchange_name}' is not supported by ccxt")
+    exchange_class = getattr(ccxt, exchange_name)
 
     config = {
         "apiKey": decrypt(api_key),

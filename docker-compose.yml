@@ -2,19 +2,25 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep PONG"]
       interval: 5s
       timeout: 5s
       retries: 5
 
   # Uncomment to use a separate Redis instance for the Celery broker.
-  # Set REDIS_BROKER_URL=redis://redis-broker:6379/0 in .env
+  # Set REDIS_BROKER_URL=redis://:<REDIS_PASSWORD>@redis-broker:6379/0 in .env
   # redis-broker:
   #   image: redis:7-alpine
   #   restart: unless-stopped
+  #   command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
+  #   environment:
+  #     REDIS_PASSWORD: ${REDIS_PASSWORD}
   #   healthcheck:
-  #     test: ["CMD", "redis-cli", "ping"]
+  #     test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep PONG"]
   #     interval: 5s
   #     timeout: 5s
   #     retries: 5

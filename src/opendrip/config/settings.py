@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
     redis_url: str = "redis://redis:6379/0"
+    redis_password: str = ""  # Used by docker-compose for requirepass; must also be embedded in redis_url
     redis_broker_url: str = ""
     sentry_dsn: str = ""
     log_level: str = "INFO"

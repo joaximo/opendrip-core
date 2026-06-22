@@ -47,12 +47,15 @@ class HealthHandler(BaseHTTPRequestHandler):
         checks = {}
         healthy = True
 
-        # Check application Redis (state store)
+        # Check application Redis (state store).
+        # Exception details are logged but NOT returned in the response body —
+        # redis errors can embed the connection URL, including the password.
         try:
             get_redis().ping()
             checks["redis"] = "ok"
-        except Exception as e:
-            checks["redis"] = str(e)
+        except Exception:
+            logger.exception("healthz_redis_check_failed")
+            checks["redis"] = "error"
             healthy = False
 
         # Check broker Redis (only if it's a different instance)
@@ -63,8 +66,9 @@ class HealthHandler(BaseHTTPRequestHandler):
                 broker_client = RedisClient().client
                 broker_client.ping()
                 checks["redis_broker"] = "ok"
-            except Exception as e:
-                checks["redis_broker"] = str(e)
+            except Exception:
+                logger.exception("healthz_broker_check_failed")
+                checks["redis_broker"] = "error"
                 healthy = False
 
         status = 200 if healthy else 503
