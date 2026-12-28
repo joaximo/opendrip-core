@@ -5,7 +5,7 @@ WORKDIR /app
 # Install pinned, hash-verified dependencies first (better layer caching,
 # and a compromised upstream release can't slip in unnoticed).
 # Regenerate after changing pyproject.toml:
-#   uv pip compile pyproject.toml -o requirements.lock --python-version 3.14 --generate-hashes
+#   uv pip compile pyproject.toml -o requirements.lock --python-version 3.14 --generate-hashes --upgrade --exclude-newer "7 days"
 COPY requirements.lock .
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
