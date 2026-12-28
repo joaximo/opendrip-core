@@ -4,7 +4,7 @@ Uses public market data only: no API keys, no Redis, and no orders.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import ccxt
@@ -77,7 +77,7 @@ def run_preview(config_path: str) -> int:
     with ThreadPoolExecutor() as pool:
         exchanges = dict(zip(exchange_ids, pool.map(_open_public_exchange, exchange_ids), strict=True))
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     rows = [("EXCHANGE", "SCHEDULE", "SPEND", "BUYS ABOUT", "FEE", "NEXT BUY (UTC)")]
     errors = []
     for schedule in config.schedules:

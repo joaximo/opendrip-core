@@ -1,7 +1,7 @@
 import fcntl
 import json
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import structlog
@@ -21,7 +21,7 @@ def append_execution(record: dict) -> None:
     Falls back to atomic append via O_APPEND if fcntl.flock fails
     (e.g., on NFS mounts or some Docker volume drivers).
     """
-    record["logged_at"] = datetime.now(timezone.utc).isoformat()
+    record["logged_at"] = datetime.now(UTC).isoformat()
 
     path = Path(settings.history_file)
     path.parent.mkdir(parents=True, exist_ok=True)

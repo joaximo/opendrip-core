@@ -35,7 +35,7 @@ def on_worker_init(**kwargs):
         for key in r.scan_iter("cb:exchange:*:opened"):
             exchange = key.split(":")[2]
             CIRCUIT_BREAKER_STATE.labels(exchange=exchange).set(1)
-    except Exception:
+    except Exception:  # noqa: S110
         pass  # Non-critical — gauge will correct itself on next transition
 
 

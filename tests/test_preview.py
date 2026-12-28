@@ -1,5 +1,5 @@
 import json
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from unittest.mock import MagicMock
 
 import ccxt
@@ -8,7 +8,7 @@ import pytest
 import opendrip.preview as preview
 from opendrip.config.models import ScheduleConfig
 
-NOW = datetime(2026, 12, 28, 18, 30, tzinfo=timezone.utc)  # a Monday
+NOW = datetime(2026, 12, 28, 18, 30, tzinfo=UTC)  # a Monday
 
 
 def _schedule(**kwargs):

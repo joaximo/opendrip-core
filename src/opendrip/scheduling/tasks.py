@@ -1,5 +1,6 @@
+import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import ccxt
 import structlog
@@ -12,19 +13,17 @@ from opendrip.crypto.client_order_id import find_order, make_client_order_id
 from opendrip.crypto.exchange import create_exchange, create_public_exchange
 from opendrip.crypto.order import place_market_buy, simulate_market_buy
 from opendrip.metrics import (
-    BUY_TOTAL,
     BUY_DURATION_SECONDS,
-    DISPATCH_TOTAL,
-    DISPATCH_SCHEDULES_FIRED,
+    BUY_TOTAL,
     CIRCUIT_BREAKER_STATE,
+    DISPATCH_SCHEDULES_FIRED,
+    DISPATCH_TOTAL,
     HISTORY_WRITE_FAILED,
 )
 from opendrip.redis import get_redis
 from opendrip.scheduling.app import celery_app
 
 logger = structlog.get_logger()
-
-import threading
 
 # Per-user time-bucket index: {user_id: {(hour, minute): [schedule indices]}}.
 # Built (or rebuilt) by _get_config() each time the adapter returns a config,
@@ -177,7 +176,7 @@ def _load_schedule_and_exchange(config, schedule_name: str) -> tuple[ScheduleCon
 def _validate_schedule_date(schedule: ScheduleConfig) -> bool:
     """Check if schedule's start_date has been reached. Returns False if not yet."""
     if schedule.start_date is not None:
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(UTC).date()
         if today < schedule.start_date:
             return False
     return True
@@ -301,7 +300,7 @@ def _send_to_dlq(task: Task, exchange_name: str, error: str, reason: str) -> Non
         error=error,
         reason=reason,
         retries=task.request.retries,
-        failed_at=datetime.now(timezone.utc).isoformat(),
+        failed_at=datetime.now(UTC).isoformat(),
     )
 
 
@@ -515,14 +514,14 @@ def dispatch_schedules(self: Task) -> dict:
     # clock time would point to the wrong minute and should_fire() would miss
     # every schedule that was due. self.request.eta is the time Beat planned
     # for this tick; fall back to now() only when called outside of Beat.
-    now = self.request.eta or datetime.now(timezone.utc)
+    now = self.request.eta or datetime.now(UTC)
 
     # If eta is stale (>60s in the past), fall back to wall clock to avoid
     # evaluating schedules against a minute that has already passed.
     if self.request.eta is not None:
-        drift = (now - datetime.now(timezone.utc)).total_seconds()
+        drift = (now - datetime.now(UTC)).total_seconds()
         if drift < -60:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
 
     DISPATCH_TOTAL.inc()
     scheduled_at = now.isoformat()
@@ -716,7 +715,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
             countdown = min(300 * (2**self.request.retries), 600)
             log.warning("rate_limit_retrying", error=str(exc), attempt=self.request.retries, countdown=countdown)
             _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="retrying", error=str(exc))
-            raise self.retry(exc=exc, countdown=countdown)
+            raise self.retry(exc=exc, countdown=countdown) from exc
         else:
             log.error("rate_limit_max_retries", error=str(exc), attempts=self.request.retries + 1)
             _record_execution(
@@ -761,7 +760,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         if self.request.retries < self.max_retries:
             log.warning("transient_error_retrying", error=str(exc), attempt=self.request.retries)
             _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="retrying", error=str(exc))
-            raise self.retry(exc=exc)
+            raise self.retry(exc=exc) from exc
         else:
             log.error("max_retries_exceeded", error=str(exc), attempts=self.request.retries + 1)
             _record_execution(
@@ -781,7 +780,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         r.delete(claim_key)
         return {"status": "failed", "reason": str(exc)}
 
-    except SoftTimeLimitExceeded:
+    except SoftTimeLimitExceeded as exc:
         # The exchange or Redis was slow during setup; the buy itself was never attempted.
         log.error("task_soft_timeout", limit_seconds=90, exchange=exchange_conf.id)
         r.delete(claim_key)
@@ -794,7 +793,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
                 status="retrying",
                 error="Task timed out after 90s (before order submission)",
             )
-            raise self.retry(exc=SoftTimeLimitExceeded(), countdown=60)
+            raise self.retry(exc=SoftTimeLimitExceeded(), countdown=60) from exc
         _record_execution(
             user_id,
             schedule_name,
@@ -813,7 +812,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         )
         r.delete(claim_key)
         if self.request.retries < self.max_retries:
-            raise self.retry(exc=exc)
+            raise self.retry(exc=exc) from exc
         _send_to_dlq(self, exchange_conf.id, str(exc), "unexpected_error_max_retries")
         return {"status": "failed", "reason": str(exc)}
 
@@ -857,9 +856,9 @@ def _compute_was_on_time(status: str, scheduled_at: str | None, executed_at_iso:
         sched_dt = datetime.fromisoformat(scheduled_at)
         exec_dt = datetime.fromisoformat(executed_at_iso)
         if sched_dt.tzinfo is None:
-            sched_dt = sched_dt.replace(tzinfo=timezone.utc)
+            sched_dt = sched_dt.replace(tzinfo=UTC)
         if exec_dt.tzinfo is None:
-            exec_dt = exec_dt.replace(tzinfo=timezone.utc)
+            exec_dt = exec_dt.replace(tzinfo=UTC)
         return abs((exec_dt - sched_dt).total_seconds()) <= ON_TIME_WINDOW_SECONDS
     except Exception:
         return False
@@ -881,7 +880,7 @@ def _record_execution(
         if fee_amount is not None and order and order.get("cost") and order["cost"] > 0:
             fee_percentage = round(fee_amount / order["cost"] * 100, 4)
 
-        executed_at_iso = executed_at or datetime.now(timezone.utc).isoformat()
+        executed_at_iso = executed_at or datetime.now(UTC).isoformat()
 
         record = {
             "user_id": user_id,

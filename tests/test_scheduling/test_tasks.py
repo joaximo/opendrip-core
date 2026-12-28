@@ -1,12 +1,11 @@
-from datetime import date, datetime, timezone
-from unittest.mock import MagicMock, call, patch
+from datetime import UTC, date, datetime
+from unittest.mock import MagicMock, patch
 
 import ccxt
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
 
 from opendrip.config.models import AppConfig, ExchangeConfig, ScheduleConfig
-
 
 SCHEDULE_KEY = "binance:BTC-USDT:1:days"
 
@@ -129,7 +128,7 @@ def test_execute_buy_before_start_date(mock_config):
 @patch("opendrip.scheduling.tasks.append_execution")
 def test_execute_buy_on_start_date(mock_append, mock_buy, mock_create, mock_config, mock_exchange, successful_order):
     """Schedule with start_date equal to today should execute normally."""
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(UTC).date()
     config = AppConfig(
         uuid="default",
         buy_time="09:00",
@@ -216,7 +215,7 @@ def test_success_sets_done_key_and_releases_claim(
 def test_failure_releases_claim_so_retry_can_proceed(
     mock_append, mock_buy, mock_create, mock_config, app_config, mock_exchange, mock_redis
 ):
-    """On transient failure before submission, at max retries: claim_key is deleted so a future attempt is not blocked."""
+    """On transient failure before submission, at max retries: claim_key is deleted so later attempts can run."""
     mock_config.return_value = app_config
     mock_create.return_value = mock_exchange
     mock_buy.side_effect = ccxt.NetworkError("connection timeout")
@@ -471,7 +470,7 @@ def test_record_execution_with_zero_cost(mock_append, mock_buy, mock_create, moc
 @patch("opendrip.scheduling.tasks._get_config")
 @patch("opendrip.scheduling.tasks.execute_buy")
 def test_dispatch_schedules_enqueues_matching(mock_execute_buy, mock_config, app_config):
-    fire_time = datetime(2024, 1, 1, 9, 0, tzinfo=timezone.utc)
+    fire_time = datetime(2024, 1, 1, 9, 0, tzinfo=UTC)
     mock_config.return_value = app_config
 
     from opendrip.scheduling.tasks import dispatch_schedules
@@ -490,7 +489,7 @@ def test_dispatch_schedules_enqueues_matching(mock_execute_buy, mock_config, app
 @patch("opendrip.scheduling.tasks._get_config")
 @patch("opendrip.scheduling.tasks.execute_buy")
 def test_dispatch_schedules_skips_non_matching(mock_execute_buy, mock_config, app_config):
-    wrong_time = datetime(2024, 1, 1, 10, 0, tzinfo=timezone.utc)
+    wrong_time = datetime(2024, 1, 1, 10, 0, tzinfo=UTC)
     mock_config.return_value = app_config
 
     from opendrip.scheduling.tasks import dispatch_schedules
@@ -517,7 +516,7 @@ def test_dispatch_schedules_multiple_fire(mock_execute_buy, mock_config):
         ],
     )
     mock_config.return_value = config
-    fire_time = datetime(2024, 1, 1, 9, 0, tzinfo=timezone.utc)
+    fire_time = datetime(2024, 1, 1, 9, 0, tzinfo=UTC)
 
     from opendrip.scheduling.tasks import dispatch_schedules
 
@@ -551,8 +550,8 @@ def test_dispatch_schedules_empty_config(mock_execute_buy, mock_config):
 def test_dispatch_uses_eta_not_wall_clock(mock_execute_buy, mock_config, app_config):
     """Dispatcher must use self.request.eta (Beat's intended time) rather than
     wall clock. This prevents missing buys when the task executes late."""
-    eta_time = datetime(2024, 1, 1, 9, 0, tzinfo=timezone.utc)  # correct minute
-    wall_time = datetime(2024, 1, 1, 9, 1, tzinfo=timezone.utc)  # 1 minute late
+    eta_time = datetime(2024, 1, 1, 9, 0, tzinfo=UTC)  # correct minute
+    wall_time = datetime(2024, 1, 1, 9, 1, tzinfo=UTC)  # 1 minute late
     mock_config.return_value = app_config
 
     import opendrip.scheduling.tasks as tasks_mod
@@ -860,7 +859,9 @@ def test_marker_ttl_for_hourly_schedule_exceeds_broker_visibility_timeout():
     from opendrip.scheduling.tasks import _slot_done_ttl, _slot_submit_ttl
 
     hourly = ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="hours")
-    monthly = ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="months", day_of_month=1)
+    monthly = ScheduleConfig(
+        exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="months", day_of_month=1
+    )
 
     assert _slot_submit_ttl(hourly) == 86400
     assert _slot_submit_ttl(monthly) == _slot_done_ttl(monthly)

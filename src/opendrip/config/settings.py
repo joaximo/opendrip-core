@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     max_slippage_percent: float = 2.0
     dry_run: bool = False  # Simulate buys with live prices; never send an order
     health_check_port: int = 8080
-    health_check_host: str = "0.0.0.0"  # Bind on all interfaces — required for K8s probes and external monitors
+    health_check_host: str = "0.0.0.0"  # noqa: S104 — all interfaces, for K8s probes and external monitors
     health_check_enabled: bool = True
     user_id: str = "default"  # Fallback for self-hosted; SaaS should override via env
     config_path: str = "config.json"

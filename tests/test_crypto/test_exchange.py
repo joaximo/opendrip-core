@@ -1,9 +1,8 @@
+from unittest.mock import MagicMock, patch
+
 import pytest
-from unittest.mock import patch, MagicMock
 
-import opendrip.crypto.exchange as exchange_mod
 from opendrip.crypto.exchange import create_exchange, get_balance
-
 
 # ── create_exchange ───────────────────────────────────────────────────────────
 
@@ -18,7 +17,7 @@ def test_create_exchange_valid(mock_ccxt, mock_get_markets):
     mock_class = MagicMock()
     mock_instance = MagicMock()
     mock_class.return_value = mock_instance
-    setattr(mock_ccxt, "binance", mock_class)
+    mock_ccxt.binance = mock_class
     fake_markets = {"BTC/USDT": {"symbol": "BTC/USDT"}}
     mock_get_markets.return_value = fake_markets
 
@@ -41,7 +40,7 @@ def test_create_exchange_with_passphrase(mock_ccxt, mock_get_markets):
     mock_class = MagicMock()
     mock_instance = MagicMock()
     mock_class.return_value = mock_instance
-    setattr(mock_ccxt, "kucoin", mock_class)
+    mock_ccxt.kucoin = mock_class
     mock_get_markets.return_value = {}
 
     create_exchange("kucoin", "key", "secret", passphrase="my-pass")
@@ -62,7 +61,7 @@ def test_different_users_get_different_instances(mock_ccxt, mock_get_markets):
     instance_a = MagicMock()
     instance_b = MagicMock()
     mock_class.side_effect = [instance_a, instance_b]
-    setattr(mock_ccxt, "binance", mock_class)
+    mock_ccxt.binance = mock_class
     mock_get_markets.return_value = {}
 
     ex_a = create_exchange("binance", "key-user-a", "secret-a")

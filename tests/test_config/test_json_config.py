@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from opendrip.config.models import AppConfig, ScheduleConfig
 from opendrip.config.json_config import load_config
+from opendrip.config.models import AppConfig, ScheduleConfig
 
 
 def test_load_valid_config(tmp_path, sample_config):
@@ -64,7 +64,10 @@ def test_invalid_day_of_month():
             buy_time="09:00",
             exchanges=[{"id": "binance", "api_key": "k", "api_secret": "s"}],
             schedules=[
-                {"exchange_id": "binance", "pair": "BTC/USDT", "amount": 50.0, "every": 1, "unit": "months", "day_of_month": 32}
+                {
+                    "exchange_id": "binance", "pair": "BTC/USDT", "amount": 50.0,
+                    "every": 1, "unit": "months", "day_of_month": 32,
+                }
             ],
         )
 
@@ -77,7 +80,10 @@ def test_valid_day_of_month_29_30_31():
             buy_time="09:00",
             exchanges=[{"id": "binance", "api_key": "k", "api_secret": "s"}],
             schedules=[
-                {"exchange_id": "binance", "pair": "BTC/USDT", "amount": 50.0, "every": 1, "unit": "months", "day_of_month": day}
+                {
+                    "exchange_id": "binance", "pair": "BTC/USDT", "amount": 50.0,
+                    "every": 1, "unit": "months", "day_of_month": day,
+                }
             ],
         )
         assert config.schedules[0].day_of_month == day

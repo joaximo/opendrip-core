@@ -77,7 +77,7 @@ class ScheduleConfig(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def validate_schedule_mode(self) -> "ScheduleConfig":
+    def validate_schedule_mode(self) -> ScheduleConfig:
         """Enforce exactly one schedule mode: (every + unit) or days_of_week."""
         has_interval = self.every is not None or self.unit is not None
         has_days = self.days_of_week is not None
@@ -86,9 +86,8 @@ class ScheduleConfig(BaseModel):
             raise ValueError("cannot set both (every + unit) and days_of_week — pick one mode")
         if not has_interval and not has_days:
             raise ValueError("must set either (every + unit) or days_of_week")
-        if has_interval:
-            if self.every is None or self.unit is None:
-                raise ValueError("every and unit must both be set together")
+        if has_interval and (self.every is None or self.unit is None):
+            raise ValueError("every and unit must both be set together")
         if has_days and self.start_date is not None:
             raise ValueError(
                 "start_date is not supported with days_of_week mode (days_of_week already specifies exact days)"
@@ -132,14 +131,14 @@ class AppConfig(BaseModel):
             raise ValueError("buy_time must be in HH:MM format")
         try:
             hour, minute = int(parts[0]), int(parts[1])
-        except ValueError:
-            raise ValueError("buy_time must be in HH:MM format")
+        except ValueError as exc:
+            raise ValueError("buy_time must be in HH:MM format") from exc
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
             raise ValueError("buy_time hour must be 0-23 and minute must be 0-59")
         return v
 
     @model_validator(mode="after")
-    def assign_buy_time(self) -> "AppConfig":
+    def assign_buy_time(self) -> AppConfig:
         """Assign a random buy_time if not explicitly provided.
 
         Spreads users across the full 24-hour day to avoid thundering-herd
@@ -147,7 +146,7 @@ class AppConfig(BaseModel):
         config.json; in SaaS mode it will be assigned at user creation.
         """
         if self.buy_time is None:
-            self.buy_time = f"{random.randint(0, 23):02d}:{random.randint(0, 59):02d}"
+            self.buy_time = f"{random.randint(0, 23):02d}:{random.randint(0, 59):02d}"  # noqa: S311
             _log.warning(
                 "buy_time_auto_assigned",
                 buy_time=self.buy_time,
@@ -156,7 +155,7 @@ class AppConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_exchange_references(self) -> "AppConfig":
+    def validate_exchange_references(self) -> AppConfig:
         exchange_ids = {ec.id for ec in self.exchanges}
         for schedule in self.schedules:
             if schedule.exchange_id not in exchange_ids:

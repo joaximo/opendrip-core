@@ -22,6 +22,7 @@ jobs:
       # The locked versions first: test exactly what the Docker image ships
       - run: pip install --require-hashes -r requirements.lock
       - run: pip install -e ".[dev]"
+      - run: ruff check src tests
       - run: pytest -m "not integration"
 
   integration:

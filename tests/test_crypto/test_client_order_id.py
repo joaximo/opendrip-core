@@ -127,7 +127,8 @@ def test_same_slot_gives_same_id_and_other_slots_differ():
 
 def test_id_is_stable_across_releases():
     """Changing the algorithm would lose orders sent just before an upgrade."""
-    assert make_client_order_id("slot:default:binance:BTC-USDT:1:days:2024-01-01:done") == "6a06da3ce7ee46cd99285e3a62573df5"
+    slot = "slot:default:binance:BTC-USDT:1:days:2024-01-01:done"
+    assert make_client_order_id(slot) == "6a06da3ce7ee46cd99285e3a62573df5"
 
 
 def test_id_fits_every_exchange_format():

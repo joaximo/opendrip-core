@@ -117,7 +117,6 @@ import sys
 
 from cryptography.fernet import Fernet, InvalidToken
 
-
 # ---------------------------------------------------------------------------
 # Module-level KEK cache
 #

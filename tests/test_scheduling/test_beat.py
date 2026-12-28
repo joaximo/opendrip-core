@@ -1,23 +1,20 @@
-from datetime import date, datetime, timezone
-
-import pytest
+from datetime import UTC, date, datetime
 
 from opendrip.config.models import ScheduleConfig
 from opendrip.scheduling.beat import BEAT_SCHEDULE, should_fire
-
 
 BUY_TIME = "09:30"
 
 
 def _schedule(**kwargs) -> ScheduleConfig:
-    defaults = dict(exchange_id="binance", pair="BTC/USDT", amount=50.0)
+    defaults = {"exchange_id": "binance", "pair": "BTC/USDT", "amount": 50.0}
     defaults.update(kwargs)
     return ScheduleConfig(**defaults)
 
 
 def _dt(year=2024, month=1, day=1, hour=9, minute=30) -> datetime:
     """2024-01-01 is a Monday (weekday=0)."""
-    return datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+    return datetime(year, month, day, hour, minute, tzinfo=UTC)
 
 
 # ── BEAT_SCHEDULE shape ──────────────────────────────────────────────────────

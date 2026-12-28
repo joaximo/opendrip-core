@@ -1,7 +1,7 @@
 import json
 import threading
 import time
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import structlog
 
@@ -100,7 +100,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def log_message(self, format, *args):
+    def log_message(self, format, *args):  # noqa: A002 — name set by the base class
         pass  # Suppress default stderr logging
 
 

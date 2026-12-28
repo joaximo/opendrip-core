@@ -8,6 +8,7 @@ Usage:
     python -m opendrip worker   # Starts Celery Worker (executes buy tasks)
 """
 
+import contextlib
 import signal
 import sys
 
@@ -55,7 +56,7 @@ def main():
                 "-Q",
                 queues,
             ]
-            os.execvp("celery", cmd)
+            os.execvp("celery", cmd)  # noqa: S606, S607 — fixed command, found on PATH
 
         case _:
             print("OpenDrip Core — Recurring crypto purchase scheduler")
@@ -88,10 +89,10 @@ def _start_beat():
     get_history_writer()
     get_user_source()
 
+    import structlog
+
     from opendrip.scheduling.app import celery_app
     from opendrip.scheduling.beat import BEAT_SCHEDULE
-
-    import structlog
 
     log = structlog.get_logger()
 
@@ -113,10 +114,8 @@ def _start_beat():
     # stop/restart doesn't lose track of the last tick times.
     def _save_schedule(signum, frame):
         log.info("beat_shutting_down", signal=signum)
-        try:
+        with contextlib.suppress(Exception):  # Best-effort; corruption is recoverable on next start
             beat.sync()
-        except Exception:
-            pass  # Best-effort; corruption is recoverable on next start
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _save_schedule)
