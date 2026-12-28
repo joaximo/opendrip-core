@@ -1,51 +1,54 @@
 """Integration tests for health endpoint with real Redis."""
 
 import json
-import os
-from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 import pytest
+import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 import opendrip.health
+from opendrip.config.settings import settings
 from opendrip.health import start_health_server
 
 pytestmark = pytest.mark.integration
 
 
-def test_healthz_returns_200_with_real_redis(redis_url):
-    opendrip.health._redis_clients.clear()
+@pytest.fixture
+def health_url(monkeypatch):
+    """Start a health server backed by the given Redis client, with an empty result cache."""
+    servers = []
 
-    with patch.dict(os.environ, {"REDIS_URL": redis_url, "REDIS_BROKER_URL": redis_url}):
+    def _start(client):
+        monkeypatch.setattr(opendrip.health, "get_redis", lambda: client)
+        monkeypatch.setattr(opendrip.health, "_health_cache", {"result": None, "timestamp": 0.0})
+        # One Redis for state and broker, so only the client above is checked
+        monkeypatch.setattr(settings, "redis_broker_url", settings.redis_url)
         server = start_health_server(port=0)
-        port = server.server_address[1]
-        try:
-            resp = urlopen(f"http://localhost:{port}/healthz")
-            assert resp.status == 200
-            body = json.loads(resp.read())
-            assert body["status"] == "healthy"
-            assert body["checks"]["redis"] == "ok"
-        finally:
-            server.shutdown()
-            opendrip.health._redis_clients.clear()
+        servers.append(server)
+        return f"http://localhost:{server.server_address[1]}/healthz"
+
+    yield _start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
 
 
-def test_healthz_returns_503_with_unreachable_redis():
-    opendrip.health._redis_clients.clear()
+def test_healthz_returns_200_with_real_redis(health_url, redis_client):
+    with urlopen(health_url(redis_client), timeout=5) as resp:
+        assert resp.status == 200
+        body = json.loads(resp.read())
+    assert body["status"] == "healthy"
+    assert body["checks"]["redis"] == "ok"
 
-    bad_url = "redis://localhost:19999/0"
-    with patch.dict(os.environ, {"REDIS_URL": bad_url, "REDIS_BROKER_URL": bad_url}):
-        server = start_health_server(port=0)
-        port = server.server_address[1]
-        try:
-            from urllib.error import HTTPError
-            try:
-                urlopen(f"http://localhost:{port}/healthz", timeout=5)
-                assert False, "Expected HTTPError"
-            except HTTPError as e:
-                assert e.code == 503
-                body = json.loads(e.read())
-                assert body["status"] == "unhealthy"
-        finally:
-            server.shutdown()
-            opendrip.health._redis_clients.clear()
+
+def test_healthz_returns_503_with_unreachable_redis(health_url):
+    client = redis.Redis(host="localhost", port=19999, socket_connect_timeout=1, retry=Retry(NoBackoff(), 0))
+    with pytest.raises(HTTPError) as exc_info:
+        urlopen(health_url(client), timeout=5)
+    assert exc_info.value.code == 503
+    body = json.loads(exc_info.value.read())
+    assert body["status"] == "unhealthy"
+    assert body["checks"]["redis"] == "error"
