@@ -2,6 +2,8 @@
 
 This document describes every component, decision, and behavior of `opendrip-core` as of March 2026. It is meant to serve as a living reference for anyone who needs to understand, modify, or extend the system.
 
+> **Historical design notes.** Parts of this document are out of date: for example, configuration now lives in `config.json`, not `config.yaml`. For current setup and behaviour, see [README.md](README.md) and [config.example.md](config.example.md).
+
 ---
 
 ## Table of Contents

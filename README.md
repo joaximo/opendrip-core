@@ -4,77 +4,73 @@ Open-source recurring cryptocurrency purchase scheduler. Set up automatic DCA (D
 
 ## How It Works
 
-1. You define your exchanges and buy schedules in a single `config.yaml` file
-2. Celery Beat reads the config and triggers buy tasks at the scheduled times
-3. Celery Workers execute market buy orders via ccxt on your exchange
-4. Every execution is logged to `history.jsonl` for full transparency
+1. You define your exchanges and buy schedules in a single `config.json` file
+2. Celery Beat triggers a dispatcher every minute, which checks which schedules are due
+3. Celery workers place market buy orders on your exchange via ccxt
+4. Every attempt is logged to `history.jsonl`
 
 No API server, no database, no user management. Just a scheduler that buys crypto on your behalf.
 
 ## Quick Start
 
+Requires Docker with Docker Compose.
+
 ```bash
-# 1. Clone and configure
-git clone https://github.com/opendrip/opendrip-core.git
+# 1. Clone and create your config files
+git clone https://github.com/joaximo/opendrip-core.git
 cd opendrip-core
-cp config.example.yaml config.yaml
-# Edit config.yaml with your exchange API keys and schedules
+cp config.example.json config.json
+cp .env.example .env
 
-# 2. Start
-docker compose up -d
+# 2. Edit both files:
+#    config.json  your exchange API keys and schedules (remove the examples you don't need)
+#    .env         set the same password in REDIS_PASSWORD and REDIS_URL
+#                 (generate one with: openssl rand -hex 24)
 
-# 3. Check it's working
-docker compose logs -f worker
+# 3. Start
+docker compose up -d --build
+
+# 4. Check it's working
+docker compose logs -f beat worker
 ```
+
+> **This places real orders with real money.** Start with small amounts and check the first buys on your exchange.
 
 ## Configuration
 
-### config.yaml
+### config.json
 
-This is the only file you need to edit. It defines your exchange connections and recurring buy schedules.
+Defines your exchange connections and recurring buys:
 
-```yaml
-exchanges:
-  my-binance:
-    exchange: binance          # ccxt exchange ID
-    api_key: "your-api-key"
-    api_secret: "your-api-secret"
-    sandbox: false             # true for testnet
-
-schedules:
-  weekly-btc:
-    exchange: my-binance       # References an exchange above
-    pair: BTC/USDT             # Trading pair
-    amount: 50                 # Amount in quote currency (e.g., 50 USDT)
-    frequency: weekly          # daily | weekly | biweekly | monthly
-    day_of_week: 0             # For weekly/biweekly. 0=Monday ... 6=Sunday
-    time: "09:00"              # UTC time
-    start_date: "2026-04-07"   # Optional. Only buy on/after this date (YYYY-MM-DD)
-
-  daily-eth:
-    exchange: my-binance
-    pair: ETH/USDT
-    amount: 25
-    frequency: daily
-    time: "09:00"
-
-  monthly-btc:
-    exchange: my-binance
-    pair: BTC/USDT
-    amount: 200
-    frequency: monthly
-    day_of_month: 1            # 1-28
-    time: "09:00"
+```json
+{
+  "uuid": "default",
+  "buy_time": "09:14",
+  "exchanges": [
+    { "id": "binance", "api_key": "your-api-key", "api_secret": "your-api-secret" }
+  ],
+  "schedules": [
+    { "exchange_id": "binance", "pair": "BTC/USDT", "amount": 50, "every": 1, "unit": "weeks", "day_of_week": 0 },
+    { "exchange_id": "binance", "pair": "ETH/USDT", "amount": 25, "every": 1, "unit": "days" }
+  ]
+}
 ```
 
-### Environment Variables (.env)
+`buy_time` is in UTC, and `amount` is in the quote currency (50 USDT for `BTC/USDT`). See [config.example.md](config.example.md) for every field and schedule type.
 
-```bash
-REDIS_URL=redis://redis:6379/0    # Celery broker
-SENTRY_DSN=                       # Optional error tracking
-LOG_LEVEL=INFO                    # DEBUG | INFO | WARNING | ERROR
-HISTORY_FILE=/data/history.jsonl  # Execution log path
-```
+### Environment variables (.env)
+
+| Variable | Default | Description |
+|---|---|---|
+| `REDIS_PASSWORD` | *(required)* | Password Docker Compose sets on Redis |
+| `REDIS_URL` | *(set it in `.env`)* | Redis connection, including the same password |
+| `REDIS_BROKER_URL` | `REDIS_URL` | Optional separate Redis for the Celery broker |
+| `HISTORY_FILE` | `/data/history.jsonl` | Execution log path |
+| `WORKER_CONCURRENCY` | `4` | Worker processes |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
+| `SENTRY_DSN` | *(empty)* | Optional error tracking |
+
+See [.env.example](.env.example) for the circuit breaker, slippage and health check settings.
 
 ## Exchange API Key Permissions
 
@@ -83,65 +79,56 @@ Create API keys with **minimum permissions**:
 | Permission | Required |
 |---|---|
 | Spot trading (buy) | Yes |
-| Read balance | Yes |
 | Withdrawal | **NEVER** |
 | Margin / Futures | **NEVER** |
 
-Protect your config file:
-
-```bash
-chmod 600 config.yaml
-```
+`config.json` and `.env` hold secrets. Both are in `.gitignore`: never commit them.
 
 ## Execution History
 
-Every buy attempt is logged to `history.jsonl` (one JSON record per line):
+Every buy attempt is logged as one JSON record per line, in a Docker volume:
 
 ```bash
-# View all executions
-cat data/history.jsonl
-
 # Last 5 executions
-tail -5 data/history.jsonl
+docker compose exec worker tail -n 5 /data/history.jsonl
 
-# Pretty print last entry
-tail -1 data/history.jsonl | jq .
-
-# Filter failures
-jq 'select(.status == "failed")' data/history.jsonl
+# Failures only (needs jq on your machine)
+docker compose exec -T worker cat /data/history.jsonl | jq 'select(.status == "failed")'
 ```
 
 ## Architecture
 
 OpenDrip Core runs as 3 Docker containers:
 
-- **Redis** — message broker for Celery
-- **Celery Beat** — reads `config.yaml`, enqueues buy tasks at scheduled times
-- **Celery Worker** — picks up tasks, executes buys via ccxt, logs results
+- **Redis**: Celery broker, plus locks, duplicate-buy protection and circuit breaker state
+- **Celery Beat**: triggers the dispatcher every minute
+- **Celery worker**: runs the dispatcher, places the orders and logs the results
 
-Each buy task: connects to exchange, validates balance, places a market buy order, and appends the result to `history.jsonl`. Exchange instances are created per-task with no shared state between workers.
+Buys are routed to one queue per exchange (`buys.<exchange>`), so you can run dedicated workers for a slow exchange. Beat and the worker each serve `/healthz` and Prometheus metrics on `/metrics`.
+
+### Error handling
+
+- **Network errors and exchange downtime**: retried up to 3 times, 60 seconds apart
+- **Rate limits**: retried up to 3 times, after 5, 10 and 10 minutes
+- **Insufficient funds**: skipped until the next scheduled buy
+- **Invalid API keys and rejected orders**: logged as failed, no retry
+- **Repeated failures**: a circuit breaker pauses buys on that exchange for 5 minutes by default
 
 ### Limitations
 
-- **Adding a new exchange type requires a worker restart.** The worker derives its queue list from `config.yaml` at startup. If you add a new exchange to your config, restart the worker so it begins listening on the new `buys.<exchange>` queue. Tasks dispatched before the restart will sit in Redis until the worker restarts.
-
-### Error Handling
-
-- **Transient errors** (rate limits, network issues, exchange downtime): retried up to 3 times with exponential backoff (60s, 120s, 240s)
-- **Permanent errors** (bad API keys, insufficient funds): logged as failed, no retry
-- Failed buys never block future scheduled buys
+- **A retry can buy twice in rare cases.** A completed buy is never repeated for the same slot. But if the connection drops or times out after the exchange receives an order and before it confirms it, the retry may place a second one.
+- **Adding a new exchange requires a worker restart**, because workers read their queue list from `config.json` at startup.
 
 ## Development
 
+Requires Python 3.14+. The integration tests also need Docker.
+
 ```bash
-# Install with dev dependencies
+python3.14 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run tests
-pytest -v
-
-# Lint
-ruff check src/ tests/
+pytest                        # all tests
+pytest -m "not integration"   # without Docker
 ```
 
 ## Credential Encryption (SaaS mode)
@@ -237,4 +224,8 @@ The KEK never touches the database. The plaintext API key never touches disk.
 
 ## License
 
-AGPLv3
+[AGPL-3.0-or-later](LICENSE)
+
+## Disclaimer
+
+This software is provided without warranty and is not financial advice. You are responsible for your API keys and for every order it places.
