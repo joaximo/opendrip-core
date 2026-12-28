@@ -174,6 +174,8 @@ To run your local code in Docker instead of the published image:
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and [SECURITY.md](SECURITY.md) to report a security problem.
+
 If you store other people's API keys in a database, see [credential encryption](docs/credential-encryption.md).
 
 ## License
