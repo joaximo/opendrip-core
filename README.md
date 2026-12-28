@@ -1,6 +1,16 @@
 # OpenDrip Core
 
-Open-source recurring cryptocurrency purchase scheduler. Set up automatic DCA (Dollar-Cost Averaging) buys on any exchange supported by [ccxt](https://github.com/ccxt/ccxt) (110+ exchanges), paying only the exchange's native trading fee (~0.1%) instead of the 1.5-4% that major platforms charge for recurring buys.
+[![CI](https://github.com/joaximo/opendrip-core/actions/workflows/ci.yml/badge.svg)](https://github.com/joaximo/opendrip-core/actions/workflows/ci.yml)
+
+Self-hosted recurring crypto buys (DCA) on any exchange supported by [ccxt](https://github.com/ccxt/ccxt) (100+). You pay your exchange's normal trading fee, for example 0.1% on Binance, instead of the 1.5-4% that major platforms charge for recurring buys.
+
+See what it would do right now, with live prices, no API keys and no orders:
+
+```bash
+docker run --rm ghcr.io/joaximo/opendrip-core:1 python -m opendrip preview
+```
+
+![The preview command listing each schedule, what it would buy, the fee and the next buy time](docs/preview.gif)
 
 ## How It Works
 
@@ -13,28 +23,36 @@ No API server, no database, no user management. Just a scheduler that buys crypt
 
 ## Quick Start
 
-Requires Docker with Docker Compose.
+Requires Docker with Docker Compose. It starts in **dry-run mode**: buys are simulated with live prices, and no order is ever sent.
 
 ```bash
-# 1. Clone and create your config files
-git clone https://github.com/joaximo/opendrip-core.git
-cd opendrip-core
-cp config.example.json config.json
-cp .env.example .env
+# 1. Download the three files you need
+mkdir opendrip && cd opendrip
+url=https://raw.githubusercontent.com/joaximo/opendrip-core/main
+curl -fsSL -O $url/docker-compose.yml
+curl -fsSL -o config.json $url/config.example.json
+curl -fsSL -o .env $url/.env.example
 
-# 2. Edit both files:
-#    config.json  your exchange API keys and schedules (remove the examples you don't need)
-#    .env         set the same password in REDIS_PASSWORD and REDIS_URL
-#                 (generate one with: openssl rand -hex 24)
+# 2. Set a random Redis password
+sed -i.bak "s/change-me-generate-a-random-password/$(openssl rand -hex 24)/" .env && rm .env.bak
 
-# 3. Start
-docker compose up -d --build
+# 3. Edit the schedules in config.json, then check them
+docker run --rm -v "$PWD/config.json:/app/config.json:ro" ghcr.io/joaximo/opendrip-core:1 python -m opendrip preview
 
-# 4. Check it's working
+# 4. Start
+docker compose up -d
 docker compose logs -f beat worker
 ```
 
+### Going live
+
 > **This places real orders with real money.** Start with small amounts and check the first buys on your exchange.
+
+1. In `config.json`, add your [API keys](#exchange-api-key-permissions) and remove every example schedule you don't want.
+2. In `.env`, set `DRY_RUN=false`.
+3. Run `docker compose up -d --force-recreate`.
+
+A dry run can't check your API keys or your balance, so watch the first real buy.
 
 ## Configuration
 
@@ -62,6 +80,7 @@ Defines your exchange connections and recurring buys:
 
 | Variable | Default | Description |
 |---|---|---|
+| `DRY_RUN` | `false` (`true` in `.env.example`) | Simulate buys and never send an order |
 | `REDIS_PASSWORD` | *(required)* | Password Docker Compose sets on Redis |
 | `REDIS_URL` | *(set it in `.env`)* | Redis connection, including the same password |
 | `REDIS_BROKER_URL` | `REDIS_URL` | Optional separate Redis for the Celery broker |
@@ -87,6 +106,23 @@ Create API keys with **minimum permissions**:
 ## Execution History
 
 Every buy attempt is logged as one JSON record per line, in a Docker volume:
+
+```json
+{
+  "schedule": "binance:BTC-USDT:4:hours",
+  "pair": "BTC/USDT",
+  "amount_fiat": 20.0,
+  "amount_crypto": 0.00041,
+  "price": 48432.13,
+  "fee_amount": 0.01985717,
+  "fee_currency": "USDT",
+  "status": "simulated",
+  "order_id": "dry-run",
+  "executed_at": "2026-12-28T18:58:51.829945+00:00"
+}
+```
+
+This one is from a dry run (some fields left out). Real buys have the status `success` and the exchange's order ID.
 
 ```bash
 # Last 5 executions
@@ -132,96 +168,13 @@ pytest                        # all tests
 pytest -m "not integration"   # without Docker
 ```
 
-## Credential Encryption (SaaS mode)
+To run your local code in Docker instead of the published image:
 
-> Self-hosted users can skip this section. If you run OpenDrip on your own machine, your API keys live in `config.json` and never leave your infrastructure.
-
-When running as a SaaS with user API keys stored in a database, OpenDrip uses **envelope encryption** to protect credentials at rest. Even if your database is fully compromised, an attacker cannot use the API keys without also obtaining your encryption key — which never touches the database.
-
-### How it works
-
-Encryption uses two layers of keys:
-
-```
-KEK (Key Encryption Key)
- └── lives only in your workers' environment variables
- └── used to encrypt/decrypt DEKs
-
-    DEK (Data Encryption Key)
-     └── a fresh random key generated per credential
-     └── stored encrypted (by the KEK) in the database
-
-        Credential (api_key / api_secret / passphrase)
-         └── stored encrypted (by the DEK) in the database
-```
-
-When a worker needs a user's API key to place a buy order:
-1. It fetches the encrypted credential + its encrypted DEK from the database.
-2. It decrypts the DEK in memory using the KEK.
-3. It decrypts the credential in memory using the DEK.
-4. It uses the plaintext key to authenticate with the exchange.
-5. Both keys are discarded when the task finishes. Nothing is written back.
-
-### Why two layers instead of one master key?
-
-With a single master key, rotating it means re-encrypting every credential in the database — a potentially slow, high-risk migration at scale.
-
-With envelope encryption:
-- **Rotating the KEK** only re-encrypts the DEKs — small blobs that take milliseconds each. The actual credentials are never touched.
-- **If one user's DEK leaks**, only that user's credentials are exposed. Every other user's data is unaffected, because each credential has its own unique DEK.
-
-### Setup
-
-**1. Generate a key:**
 ```bash
-python -m opendrip.crypto.credentials generate
-# outputs: gAAAAAB... (your KEK)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
 
-**2. Set environment variables on your workers:**
-```bash
-CREDENTIALS_KEK_V1=gAAAAAB...         # your generated key
-CREDENTIALS_ACTIVE_KEK_VERSION=v1     # which version encrypts new data
-```
-
-**3. Encrypt credentials before storing in the database:**
-```python
-from opendrip.crypto.credentials import encrypt
-encrypted_api_key = encrypt("user_plaintext_api_key")
-# store this in the database, e.g.: env:v1:gAAAAAB...:gAAAAAB...
-```
-
-Workers decrypt automatically when building exchange connections. No other code changes are needed.
-
-### Rotating the KEK (zero downtime)
-
-**Step 1 — Introduce the new key alongside the old one:**
-```bash
-CREDENTIALS_KEK_V1=<old_key>         # keep the old key
-CREDENTIALS_KEK_V2=<new_key>         # add the new key
-CREDENTIALS_ACTIVE_KEK_VERSION=v2    # new credentials use v2
-```
-Deploy workers. They can now decrypt both v1 and v2 credentials. Users see nothing.
-
-**Step 2 — Re-encrypt all v1 DEKs with v2 (migration script):**
-
-Workers stay fully live during this. Each row is migrated atomically. Only the tiny DEK blobs change — the actual encrypted credentials are untouched.
-
-**Step 3 — Remove the old key:**
-```bash
-# Remove CREDENTIALS_KEK_V1 from workers, redeploy.
-```
-Done. v1 is fully retired.
-
-### What lives where
-
-| Data | Location | Encrypted? |
-|---|---|---|
-| User's API key | Database | Yes (with DEK) |
-| DEK for that key | Database | Yes (with KEK) |
-| KEK | Workers env only | Never stored |
-
-The KEK never touches the database. The plaintext API key never touches disk.
+If you store other people's API keys in a database, see [credential encryption](docs/credential-encryption.md).
 
 ## License
 
