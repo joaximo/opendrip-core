@@ -108,6 +108,24 @@ def _get_markets(exchange_name: str, exchange_class) -> dict:
         r.blpop(f"{MARKETS_NOTIFY_CHANNEL_PREFIX}:{exchange_name}", timeout=MARKETS_LOCK_TTL)
 
 
+def _exchange_class(exchange_name: str):
+    """Return the ccxt class for an exchange ID."""
+    # Membership check against the official registry BEFORE getattr — prevents
+    # user-supplied names (SaaS mode) from resolving arbitrary ccxt module
+    # attributes that aren't exchange classes.
+    if exchange_name not in SUPPORTED_EXCHANGES:
+        raise ValueError(f"Exchange '{exchange_name}' is not supported by ccxt")
+    return getattr(ccxt, exchange_name)
+
+
+def create_public_exchange(exchange_name: str) -> ccxt.Exchange:
+    """Create an exchange client without credentials: it can read prices but not place orders."""
+    exchange_class = _exchange_class(exchange_name)
+    exchange = exchange_class({"enableRateLimit": True})
+    exchange.markets = _get_markets(exchange_name, exchange_class)
+    return exchange
+
+
 def create_exchange(
     exchange_name: str,
     api_key: str,
@@ -127,12 +145,7 @@ def create_exchange(
     (load_markets() also sets exchange.markets post-construction). The exchange
     instance is not returned or used until markets are fully populated.
     """
-    # Membership check against the official registry BEFORE getattr — prevents
-    # user-supplied names (SaaS mode) from resolving arbitrary ccxt module
-    # attributes that aren't exchange classes.
-    if exchange_name not in SUPPORTED_EXCHANGES:
-        raise ValueError(f"Exchange '{exchange_name}' is not supported by ccxt")
-    exchange_class = getattr(ccxt, exchange_name)
+    exchange_class = _exchange_class(exchange_name)
 
     config = {
         "apiKey": decrypt(api_key),

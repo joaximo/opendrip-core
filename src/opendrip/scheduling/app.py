@@ -9,6 +9,10 @@ def on_worker_init(**kwargs):
     from opendrip.logging import setup_logging
 
     setup_logging()
+    if settings.dry_run:
+        import structlog
+
+        structlog.get_logger().warning("dry_run_enabled", hint="No real orders. Set DRY_RUN=false in .env to go live")
     if settings.sentry_dsn:
         import sentry_sdk
 

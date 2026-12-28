@@ -217,6 +217,7 @@ Uses Pydantic Settings (`BaseSettings`) which reads from a `.env` file and/or OS
 | `HISTORY_FILE` | `/data/history.jsonl` | Absolute path where execution records are appended. Parent directories are created automatically. |
 | `WORKER_CONCURRENCY` | `4` | Number of Celery worker child processes. Each process handles one task at a time (`prefetch_multiplier=1`). |
 | `MAX_SLIPPAGE_PERCENT` | `2.0` | Maximum acceptable slippage percentage for fallback (Strategy 2) orders. If the fill price deviates more than this from the quoted price, a warning is logged. |
+| `DRY_RUN` | `false` | Simulate buys with live public prices and never send an order. History records get `status: "simulated"` and `dry_run: true`. |
 | `HEALTH_CHECK_PORT` | `8080` | Port for the HTTP health check server (`/healthz`). |
 | `HEALTH_CHECK_ENABLED` | `True` | Whether to start the health check server. |
 

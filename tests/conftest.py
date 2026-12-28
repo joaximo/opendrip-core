@@ -3,6 +3,8 @@ from unittest.mock import MagicMock
 import ccxt
 import pytest
 
+from opendrip.config.settings import settings
+
 
 @pytest.fixture(autouse=True)
 def no_exchange_requests(monkeypatch):
@@ -12,6 +14,12 @@ def no_exchange_requests(monkeypatch):
         pytest.fail(f"Test tried to reach a real exchange: {url}")
 
     monkeypatch.setattr(ccxt.Exchange, "fetch", blocked)
+
+
+@pytest.fixture(autouse=True)
+def live_mode(monkeypatch):
+    """Test the live mode by default, even if the developer's own .env sets DRY_RUN=true."""
+    monkeypatch.setattr(settings, "dry_run", False)
 
 
 @pytest.fixture

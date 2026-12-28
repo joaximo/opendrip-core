@@ -9,8 +9,8 @@ from celery.exceptions import SoftTimeLimitExceeded
 from opendrip.config.models import AppConfig, ExchangeConfig, ScheduleConfig
 from opendrip.config.settings import settings
 from opendrip.crypto.client_order_id import find_order, make_client_order_id
-from opendrip.crypto.exchange import create_exchange
-from opendrip.crypto.order import place_market_buy
+from opendrip.crypto.exchange import create_exchange, create_public_exchange
+from opendrip.crypto.order import place_market_buy, simulate_market_buy
 from opendrip.metrics import (
     BUY_TOTAL,
     BUY_DURATION_SECONDS,
@@ -236,6 +236,10 @@ def _execute_order(
     SlotAlreadySubmittedError if another attempt already sent it. After any other
     exception nothing was bought, so the caller may handle it as a normal failure.
     """
+    if settings.dry_run:
+        # This client has no API keys, so it could not place an order even by mistake.
+        return simulate_market_buy(create_public_exchange(exchange_conf.id), schedule.pair, schedule.amount)
+
     exchange = _open_exchange(exchange_conf)
 
     symbol_info = exchange.markets.get(schedule.pair)
@@ -643,6 +647,9 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     r = _get_redis()
     claim_key, done_key = _slot_keys(user_id, schedule_name, scheduled_at, schedule.is_sub_daily)
     done_ttl = _slot_done_ttl(schedule)
+    if settings.dry_run:
+        # A simulated buy must not mark the real slot as bought: going live the same day has to work.
+        claim_key, done_key = f"dry-run:{claim_key}", f"dry-run:{done_key}"
 
     # done_key: set only after a successful order — permanent dedup guard for this slot.
     if r.exists(done_key):
@@ -812,7 +819,9 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
 
     # The order exists. Redis errors or a late soft timeout must not hide it from history;
     # if done_key could not be saved, submit_key still blocks a second buy.
-    log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
+    # A simulated buy gets its own status, so nothing that counts successful buys includes it.
+    status = "simulated" if settings.dry_run else "success"
+    log.info("order_simulated" if settings.dry_run else "order_placed", order_id=order.get("id"), pair=schedule.pair)
     try:
         r.set(done_key, "1", ex=done_ttl)
         r.delete(claim_key)
@@ -822,13 +831,13 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
 
     _record_execution(
         user_id, schedule_name, exchange_conf.id, schedule,
-        status="success", order=order, scheduled_at=scheduled_at,
+        status=status, order=order, scheduled_at=scheduled_at,
         # A recovered order was filled when it was sent, not now.
         executed_at=order.get("datetime") if already_submitted else None,
     )
-    BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="success").inc()
+    BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status=status).inc()
 
-    return {"status": "success", "order_id": order.get("id")}
+    return {"status": status, "order_id": order.get("id")}
 
 
 # A drip is considered "on time" when it fires within this window of its
@@ -874,26 +883,27 @@ def _record_execution(
 
         executed_at_iso = executed_at or datetime.now(timezone.utc).isoformat()
 
-        append_execution(
-            {
-                "user_id": user_id,
-                "schedule": schedule_name,
-                "exchange": exchange_name,
-                "pair": schedule.pair if schedule else None,
-                "amount_fiat": schedule.amount if schedule else None,
-                "amount_crypto": order.get("filled") if order else None,
-                "price": order.get("average") if order else None,
-                "fee_amount": fee_amount,
-                "fee_percentage": fee_percentage,
-                "fee_currency": fee_data.get("currency") if fee_data else None,
-                "slippage_pct": order.get("slippage_pct") if order else None,
-                "status": status,
-                "error": error,
-                "order_id": order.get("id") if order else None,
-                "executed_at": executed_at_iso,
-                "was_on_time": _compute_was_on_time(status, scheduled_at, executed_at_iso),
-            }
-        )
+        record = {
+            "user_id": user_id,
+            "schedule": schedule_name,
+            "exchange": exchange_name,
+            "pair": schedule.pair if schedule else None,
+            "amount_fiat": schedule.amount if schedule else None,
+            "amount_crypto": order.get("filled") if order else None,
+            "price": order.get("average") if order else None,
+            "fee_amount": fee_amount,
+            "fee_percentage": fee_percentage,
+            "fee_currency": fee_data.get("currency") if fee_data else None,
+            "slippage_pct": order.get("slippage_pct") if order else None,
+            "status": status,
+            "error": error,
+            "order_id": order.get("id") if order else None,
+            "executed_at": executed_at_iso,
+            "was_on_time": _compute_was_on_time(status, scheduled_at, executed_at_iso),
+        }
+        if settings.dry_run:
+            record["dry_run"] = True
+        append_execution(record)
     except Exception:
         logger.exception("record_execution_failed", schedule=schedule_name, status=status)
         HISTORY_WRITE_FAILED.inc()

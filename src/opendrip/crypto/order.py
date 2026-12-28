@@ -8,6 +8,61 @@ from opendrip.crypto.client_order_id import client_order_params
 logger = structlog.get_logger()
 
 
+def _check_order(exchange: ccxt.Exchange, pair: str, fiat_amount: float) -> dict:
+    """Return the market for a pair. Raises ValueError if the exchange would refuse the order."""
+    if not exchange.markets:
+        raise ValueError(f"Market data not available for {exchange.id}")
+
+    symbol_info = exchange.markets.get(pair)
+    if symbol_info is None:
+        raise ValueError(f"Trading pair '{pair}' not available on {exchange.id}")
+
+    # Check minimum order size
+    min_cost = symbol_info.get("limits", {}).get("cost", {}).get("min")
+    if min_cost and fiat_amount < min_cost:
+        raise ValueError(f"Order amount {fiat_amount} below exchange minimum {min_cost} for {pair}")
+    return symbol_info
+
+
+def _convert_at_market_price(exchange: ccxt.Exchange, pair: str, fiat_amount: float) -> tuple[float, float]:
+    """Return (current price, amount of crypto that fiat_amount buys at that price)."""
+    ticker = exchange.fetch_ticker(pair)
+    current_price = ticker.get("ask") or ticker.get("last")
+
+    if current_price is None or current_price <= 0:
+        raise ValueError(f"Could not fetch valid price for {pair} on {exchange.id}")
+
+    base_amount = fiat_amount / current_price
+    base_amount = float(exchange.amount_to_precision(pair, base_amount))
+
+    if base_amount <= 0:
+        raise ValueError(
+            f"Amount {fiat_amount} too small for {pair} on {exchange.id} "
+            f"— rounds to 0 after applying exchange precision rules"
+        )
+    return current_price, base_amount
+
+
+def simulate_market_buy(exchange: ccxt.Exchange, pair: str, fiat_amount: float) -> dict:
+    """Return the order a market buy would give at the current price, without sending anything.
+
+    Only reads public data, so it can't check the balance or the API keys. The fee
+    is the exchange's standard one, or None if ccxt doesn't know it.
+    """
+    symbol_info = _check_order(exchange, pair, fiat_amount)
+    price, base_amount = _convert_at_market_price(exchange, pair, fiat_amount)
+    cost = base_amount * price
+    fee_rate = symbol_info.get("taker")
+    return {
+        "id": "dry-run",
+        "filled": base_amount,
+        "average": price,
+        "cost": cost,
+        "fee": None if fee_rate is None else {"cost": round(cost * fee_rate, 8), "currency": symbol_info.get("quote")},
+        "status": "closed",
+    }
+
+
 def place_market_buy(
     exchange: ccxt.Exchange,
     pair: str,
@@ -30,17 +85,7 @@ def place_market_buy(
 
     Returns the ccxt order dict.
     """
-    if not exchange.markets:
-        raise ValueError(f"Market data not available for {exchange.id}")
-
-    symbol_info = exchange.markets.get(pair)
-    if symbol_info is None:
-        raise ValueError(f"Trading pair '{pair}' not available on {exchange.id}")
-
-    # Check minimum order size
-    min_cost = symbol_info.get("limits", {}).get("cost", {}).get("min")
-    if min_cost and fiat_amount < min_cost:
-        raise ValueError(f"Order amount {fiat_amount} below exchange minimum {min_cost} for {pair}")
+    _check_order(exchange, pair, fiat_amount)
 
     params = client_order_params(exchange, client_order_id)
 
@@ -53,20 +98,7 @@ def place_market_buy(
 
     # Strategy 2: Manual conversion via current price
     logger.info("placing_manual_conversion_order", exchange=exchange.id, pair=pair, cost=fiat_amount)
-    ticker = exchange.fetch_ticker(pair)
-    current_price = ticker.get("ask") or ticker.get("last")
-
-    if current_price is None or current_price <= 0:
-        raise ValueError(f"Could not fetch valid price for {pair} on {exchange.id}")
-
-    base_amount = fiat_amount / current_price
-    base_amount = float(exchange.amount_to_precision(pair, base_amount))
-
-    if base_amount <= 0:
-        raise ValueError(
-            f"Amount {fiat_amount} too small for {pair} on {exchange.id} "
-            f"— rounds to 0 after applying exchange precision rules"
-        )
+    current_price, base_amount = _convert_at_market_price(exchange, pair, fiat_amount)
 
     if before_submit is not None:
         before_submit()

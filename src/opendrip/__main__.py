@@ -3,6 +3,7 @@ opendrip-core entrypoint.
 
 Usage:
     python -m opendrip          # Prints help
+    python -m opendrip preview  # Simulates every schedule once (no keys, no Redis, no orders)
     python -m opendrip beat     # Starts Celery Beat (reads config.json, schedules tasks)
     python -m opendrip worker   # Starts Celery Worker (executes buy tasks)
 """
@@ -25,6 +26,11 @@ def main():
     command = sys.argv[1] if len(sys.argv) > 1 else "help"
 
     match command:
+        case "preview":
+            from opendrip.preview import run_preview
+
+            sys.exit(run_preview(settings.config_path))
+
         case "beat":
             _start_beat()
 
@@ -55,6 +61,7 @@ def main():
             print("OpenDrip Core — Recurring crypto purchase scheduler")
             print()
             print("Usage:")
+            print("  python -m opendrip preview  Simulate every schedule once (no keys, no orders)")
             print("  python -m opendrip beat     Start the scheduler (reads config.json)")
             print("  python -m opendrip worker   Start the task worker (executes buys)")
             print()

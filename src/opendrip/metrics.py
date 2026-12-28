@@ -5,8 +5,8 @@ from prometheus_client import Counter, Gauge, Histogram
 # Labels are bounded by design:
 #   exchange       — ccxt exchange ID (binance, kraken, etc.) — ~10 values
 #   frequency_type — daily | weekly | monthly | sub_daily     — 4 values
-#   status         — success | failed | skipped | retrying    — 4 values
-# Total max cardinality: 10 × 4 × 4 = 160 time series for BUY_TOTAL.
+#   status         — success | failed | skipped | retrying | simulated — 5 values
+# Total max cardinality: 10 × 4 × 5 = 200 time series for BUY_TOTAL.
 
 BUY_TOTAL = Counter(
     "opendrip_buy_total",
