@@ -18,7 +18,9 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: requirements.lock
+      # The locked versions first: test exactly what the Docker image ships
+      - run: pip install --require-hashes -r requirements.lock
       - run: pip install -e ".[dev]"
       - run: pytest -m "not integration"
 
@@ -30,7 +32,9 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: requirements.lock
+      # The locked versions first: test exactly what the Docker image ships
+      - run: pip install --require-hashes -r requirements.lock
       - run: pip install -e ".[dev]"
       - run: pytest -m integration
 

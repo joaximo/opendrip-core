@@ -90,8 +90,8 @@ def make_exchange():
             "precision": {"amount": 1e-8, "price": 0.01, "cost": 0.01},
             "info": {"orderTypes": ["LIMIT", "MARKET"], "quoteIncrement": "0.01"},
         })
-        # Skip Bybit's account type queries, which come before the order request
-        exchange.options |= {"enableUnifiedMargin": False, "enableUnifiedAccount": True}
+        # Skip Bybit's and KuCoin's account type queries, which come before the order request
+        exchange.options |= {"enableUnifiedMargin": False, "enableUnifiedAccount": True, "uta": False}
         exchange.markets = json.loads(json.dumps({PAIR: market}))  # injected from the Redis cache in production
         exchange.requests = []
 
