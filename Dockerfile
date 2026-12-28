@@ -10,7 +10,7 @@ COPY requirements.lock .
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 COPY pyproject.toml .
-COPY README.md .
+COPY README.md config.example.json ./
 COPY src/ src/
 RUN pip install --no-cache-dir --no-deps .
 

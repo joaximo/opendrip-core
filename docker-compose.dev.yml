@@ -1,0 +1,9 @@
+# Runs your local code instead of the published image:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+services:
+  beat:
+    image: opendrip-core:dev
+    build: .
+  worker:
+    image: opendrip-core:dev
+    build: .

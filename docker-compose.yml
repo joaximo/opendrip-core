@@ -27,7 +27,7 @@ services:
 
   # Dispatcher - runs Celery Beat (single instance, minimal resources)
   beat:
-    build: .
+    image: ghcr.io/joaximo/opendrip-core:1
     command: python -m opendrip beat
     restart: unless-stopped
     env_file: .env
@@ -45,7 +45,7 @@ services:
 
   # Generic worker - processes all queues. Use this for simple setups.
   worker:
-    build: .
+    image: ghcr.io/joaximo/opendrip-core:1
     command: python -m opendrip worker
     restart: unless-stopped
     env_file: .env
@@ -69,7 +69,7 @@ services:
   #
   # Example for Binance-heavy setup:
   # worker-binance:
-  #   build: .
+  #   image: ghcr.io/joaximo/opendrip-core:1
   #   command: celery -A opendrip.scheduling.app worker --loglevel=info --concurrency=20 -Q buys.binance
   #   restart: unless-stopped
   #   env_file: .env
@@ -84,7 +84,7 @@ services:
   #
   # Example for Kraken:
   # worker-kraken:
-  #   build: .
+  #   image: ghcr.io/joaximo/opendrip-core:1
   #   command: celery -A opendrip.scheduling.app worker --loglevel=info --concurrency=5 -Q buys.kraken
   #   restart: unless-stopped
   #   env_file: .env
