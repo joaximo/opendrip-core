@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, call, patch
 
 import ccxt
 import pytest
+from celery.exceptions import SoftTimeLimitExceeded
 
 from opendrip.config.models import AppConfig, ExchangeConfig, ScheduleConfig
 
@@ -215,7 +216,7 @@ def test_success_sets_done_key_and_releases_claim(
 def test_failure_releases_claim_so_retry_can_proceed(
     mock_append, mock_buy, mock_create, mock_config, app_config, mock_exchange, mock_redis
 ):
-    """On transient failure at max retries: claim_key is deleted so a future attempt is not blocked."""
+    """On transient failure before submission, at max retries: claim_key is deleted so a future attempt is not blocked."""
     mock_config.return_value = app_config
     mock_create.return_value = mock_exchange
     mock_buy.side_effect = ccxt.NetworkError("connection timeout")
@@ -704,3 +705,313 @@ def test_circuit_opens_at_threshold(mock_redis):
         c for c in mock_redis.set.call_args_list if len(c.args) > 0 and "cb:user:user1:binance:opened" in c.args
     )
     assert open_call.kwargs.get("ex") == 300
+
+
+# ── ambiguous submissions: never buy twice ───────────────────────────────────
+#
+# These run the real place_market_buy() against a mock exchange and a Redis fake
+# that keeps state between runs. Celery's eager mode runs self.retry() inline, so
+# a single apply() already covers "fail, then retry".
+
+SCHEDULED_AT = "2024-01-01T09:00:00+00:00"
+SLOT = f"slot:default:{SCHEDULE_KEY}:2024-01-01"
+
+
+class FakeRedis:
+    """The subset of Redis used by execute_buy, keeping state between runs."""
+
+    def __init__(self):
+        self.data = {}
+        self.ttl = {}
+
+    def exists(self, key):
+        return int(key in self.data)
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.data:
+            return None
+        self.data[key] = value
+        self.ttl[key] = ex
+        return True
+
+    def delete(self, *keys):
+        return sum(self.data.pop(key, None) is not None for key in keys)
+
+    def eval(self, *args):
+        return 0  # circuit breaker probe script: not in half-open state
+
+    def pipeline(self):
+        pipe = MagicMock()
+        pipe.execute.return_value = [1, True]
+        return pipe
+
+
+@pytest.fixture
+def slot_env(app_config, mock_exchange):
+    """Run execute_buy with only the exchange, Redis, config and history replaced."""
+    env = MagicMock()
+    env.redis = FakeRedis()
+    env.exchange = mock_exchange
+    env.create_order = mock_exchange.create_market_buy_order_with_cost
+    env.order = env.create_order.return_value
+
+    def run():
+        from opendrip.scheduling.tasks import execute_buy
+
+        return execute_buy.apply(args=["default", SCHEDULE_KEY, SCHEDULED_AT]).get()
+
+    env.run = run
+    mock_exchange.fetch_order.side_effect = ccxt.OrderNotFound("not found")  # lookups are inconclusive by default
+    with (
+        patch("opendrip.crypto.client_order_id.time.sleep"),
+        patch("opendrip.scheduling.tasks._get_redis", return_value=env.redis),
+        patch("opendrip.scheduling.tasks._get_config", return_value=app_config),
+        patch("opendrip.scheduling.tasks.create_exchange", return_value=mock_exchange) as env.create_exchange,
+        patch("opendrip.scheduling.tasks.append_execution") as append,
+    ):
+        env.history = lambda: [c.args[0] for c in append.call_args_list]
+        yield env
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ccxt.RequestTimeout("read timed out"),
+        ccxt.ExchangeNotAvailable("502 Bad Gateway"),
+        ccxt.BadResponse("execution status unknown"),
+        ccxt.BadRequest("408000 Network timeout"),  # how ccxt maps this KuCoin code
+        ccxt.OrderNotFound("order not found"),
+        ccxt.InvalidOrder("170146 Order creation timeout"),  # how ccxt maps this Bybit code
+        ccxt.InvalidOrder("Duplicate order sent."),
+        SoftTimeLimitExceeded(),
+        KeyError("unexpected response shape"),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_ambiguous_error_during_submission_never_buys_again(slot_env, error):
+    slot_env.create_order.side_effect = [error, slot_env.order]
+
+    first = slot_env.run()
+    slot_env.redis.delete(f"{SLOT}:claim")  # claim expired
+    second = slot_env.run()
+
+    assert slot_env.create_order.call_count == 1
+    assert first["status"] == second["status"] == "failed"
+    first_record = slot_env.history()[0]
+    assert first_record["status"] == "failed"
+    assert "order status unknown, check the exchange" in first_record["error"].lower()
+
+
+def test_ambiguous_error_in_manual_conversion_never_buys_again(slot_env):
+    slot_env.exchange.has = {"createMarketBuyOrderWithCost": False}
+    slot_env.exchange.fetch_ticker.return_value = {"last": 42000.0}
+    slot_env.exchange.amount_to_precision.return_value = "0.00119"
+    slot_env.exchange.create_market_buy_order.side_effect = [ccxt.RequestTimeout("read timed out"), slot_env.order]
+
+    slot_env.run()
+    slot_env.redis.delete(f"{SLOT}:claim")
+    slot_env.run()
+
+    assert slot_env.exchange.create_market_buy_order.call_count == 1
+
+
+def test_redelivery_after_worker_crash_does_not_buy(slot_env):
+    """Worker died after sending: marker present, claim expired, done_key never set, order not found."""
+    slot_env.redis.set(f"{SLOT}:submitting", "1")
+
+    result = slot_env.run()
+
+    assert result["status"] == "failed"
+    slot_env.create_order.assert_not_called()
+    assert "order status unknown" in slot_env.history()[0]["error"].lower()
+
+
+def test_slot_submitted_by_another_worker_during_preparation_does_not_buy(slot_env):
+    """The marker is claimed atomically, so a worker whose claim expired cannot also send."""
+
+    def other_worker_submits(*args, **kwargs):
+        slot_env.redis.set(f"{SLOT}:submitting", "1")
+        return slot_env.exchange
+
+    slot_env.create_exchange.side_effect = other_worker_submits
+
+    assert slot_env.run()["status"] == "failed"
+    slot_env.create_order.assert_not_called()
+
+
+def test_marker_is_saved_before_sending_and_outlives_redelivery(slot_env):
+    seen = {}
+
+    def create(*args, **kwargs):
+        seen.update(slot_env.redis.ttl)
+        return slot_env.order
+
+    slot_env.create_order.side_effect = create
+
+    assert slot_env.run()["status"] == "success"
+    assert seen[f"{SLOT}:submitting"] >= 86400
+
+
+def test_marker_ttl_for_hourly_schedule_exceeds_broker_visibility_timeout():
+    """Redis redelivers unacked tasks after 1h, exactly the done_key TTL of an hourly schedule."""
+    from opendrip.scheduling.tasks import _slot_done_ttl, _slot_submit_ttl
+
+    hourly = ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="hours")
+    monthly = ScheduleConfig(exchange_id="binance", pair="BTC/USDT", amount=50.0, every=1, unit="months", day_of_month=1)
+
+    assert _slot_submit_ttl(hourly) == 86400
+    assert _slot_submit_ttl(monthly) == _slot_done_ttl(monthly)
+
+
+def test_network_error_loading_exchange_retries_and_buys_once(slot_env):
+    slot_env.create_exchange.side_effect = [ccxt.NetworkError("markets unavailable"), slot_env.exchange]
+
+    slot_env.run()
+
+    assert slot_env.create_order.call_count == 1
+    assert [r["status"] for r in slot_env.history()] == ["retrying", "success"]
+
+
+def test_network_error_fetching_ticker_retries_and_buys_once(slot_env):
+    slot_env.exchange.has = {"createMarketBuyOrderWithCost": False}
+    slot_env.exchange.fetch_ticker.side_effect = [ccxt.NetworkError("ticker unavailable"), {"last": 42000.0}]
+    slot_env.exchange.amount_to_precision.return_value = "0.00119"
+    slot_env.exchange.create_market_buy_order.return_value = slot_env.order
+
+    slot_env.run()
+
+    assert slot_env.exchange.create_market_buy_order.call_count == 1
+    assert [r["status"] for r in slot_env.history()] == ["retrying", "success"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ccxt.InsufficientFunds("no funds"), ccxt.AuthenticationError("bad key"), ccxt.InvalidOrder("bad lot size")],
+    ids=lambda e: type(e).__name__,
+)
+def test_definite_rejection_clears_marker(slot_env, error):
+    slot_env.create_order.side_effect = error
+
+    slot_env.run()
+
+    assert slot_env.create_order.call_count == 1
+    assert f"{SLOT}:submitting" not in slot_env.redis.data
+    assert f"{SLOT}:claim" not in slot_env.redis.data
+    assert "unknown" not in slot_env.history()[0]["error"].lower()
+
+
+@pytest.mark.parametrize("error", [ccxt.RateLimitExceeded("429"), ccxt.InvalidNonce("EAPI:Invalid nonce")])
+def test_transient_rejection_retries_and_buys(slot_env, error):
+    """The exchange refused these before accepting an order, so retrying is safe."""
+    slot_env.create_order.side_effect = [error, slot_env.order]
+
+    slot_env.run()
+
+    assert slot_env.create_order.call_count == 2  # one rejected, one filled
+    assert [r["status"] for r in slot_env.history()] == ["retrying", "success"]
+
+
+@pytest.mark.parametrize("error", [ConnectionError("redis down"), SoftTimeLimitExceeded()])
+def test_failure_after_confirmed_order_is_still_recorded_as_success(slot_env, error):
+    """The order is known to exist: a bookkeeping failure must not hide it or retry it."""
+    with patch("opendrip.scheduling.tasks._cb_record_success", side_effect=error):
+        result = slot_env.run()
+
+    assert result["status"] == "success"
+    assert slot_env.create_order.call_count == 1
+    assert [r["status"] for r in slot_env.history()] == ["success"]
+
+
+# ── recovering the real result by client order ID ────────────────────────────
+
+
+@pytest.fixture
+def sent_order(slot_env):
+    """The order as the exchange reports it when looked up by its client order ID."""
+    from opendrip.crypto.client_order_id import make_client_order_id
+
+    return slot_env.order | {
+        "clientOrderId": make_client_order_id(f"{SLOT}:done"),
+        "datetime": "2024-01-01T09:00:03.000Z",
+    }
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ccxt.RequestTimeout("read timed out"), SoftTimeLimitExceeded(), ccxt.InvalidOrder("Duplicate order sent.")],
+    ids=lambda e: type(e).__name__,
+)
+def test_lost_response_is_recovered_as_success(slot_env, sent_order, error):
+    slot_env.create_order.side_effect = error
+    slot_env.exchange.fetch_order.side_effect = [ccxt.OrderNotFound("not yet"), sent_order]
+
+    first = slot_env.run()
+    second = slot_env.run()
+
+    assert first == {"status": "success", "order_id": sent_order["id"]}
+    assert second["status"] == "skipped"
+    assert slot_env.create_order.call_count == 1
+    assert f"{SLOT}:done" in slot_env.redis.data
+    [record] = slot_env.history()
+    assert record["status"] == "success"
+    assert record["amount_crypto"] == sent_order["filled"]
+
+
+def test_order_is_sent_and_looked_up_with_the_same_id(slot_env, sent_order):
+    slot_env.create_order.side_effect = ccxt.RequestTimeout("read timed out")
+    slot_env.exchange.fetch_order.side_effect = [sent_order]
+
+    slot_env.run()
+
+    expected = {"clientOrderId": sent_order["clientOrderId"]}
+    assert slot_env.create_order.call_args.args[2] == expected
+    assert slot_env.exchange.fetch_order.call_args.args[2] == expected
+
+
+def test_redelivery_after_worker_crash_recovers_the_order(slot_env, sent_order):
+    slot_env.redis.set(f"{SLOT}:submitting", "1")
+    slot_env.redis.set("cb:exchange:binance:opened", "1")  # must not hide the order: nothing is bought
+    slot_env.exchange.fetch_order.side_effect = [sent_order]
+
+    assert slot_env.run()["status"] == "success"
+
+    slot_env.create_order.assert_not_called()
+    [record] = slot_env.history()
+    assert record["executed_at"] == sent_order["datetime"]
+
+
+def test_redelivery_does_not_buy_when_exchange_is_unreachable(slot_env):
+    slot_env.redis.set(f"{SLOT}:submitting", "1")
+    slot_env.create_exchange.side_effect = ccxt.NetworkError("down")
+
+    assert slot_env.run()["status"] == "failed"
+
+    slot_env.create_order.assert_not_called()
+    [record] = slot_env.history()
+    assert "order status unknown" in record["error"].lower()
+
+
+def test_order_that_ended_unfilled_is_a_failure_and_not_retried(slot_env, sent_order):
+    slot_env.create_order.side_effect = ccxt.RequestTimeout("read timed out")
+    slot_env.exchange.fetch_order.side_effect = [sent_order | {"status": "canceled", "filled": 0.0}]
+
+    result = slot_env.run()
+
+    assert result["status"] == "failed"
+    assert "without being filled" in result["reason"]
+    assert slot_env.create_order.call_count == 1
+    assert f"{SLOT}:done" not in slot_env.redis.data
+
+
+@pytest.mark.parametrize("error", [SoftTimeLimitExceeded(), KeyError("unexpected response shape")])
+def test_crash_during_lookup_never_buys_again(slot_env, error):
+    slot_env.create_order.side_effect = ccxt.RequestTimeout("read timed out")
+    slot_env.exchange.fetch_order.side_effect = error
+
+    assert slot_env.run()["status"] == "failed"
+
+    assert slot_env.create_order.call_count == 1
+    assert "order status unknown" in slot_env.history()[0]["error"].lower()

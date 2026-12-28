@@ -8,6 +8,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 from opendrip.config.models import AppConfig, ExchangeConfig, ScheduleConfig
 from opendrip.config.settings import settings
+from opendrip.crypto.client_order_id import find_order, make_client_order_id
 from opendrip.crypto.exchange import create_exchange
 from opendrip.crypto.order import place_market_buy
 from opendrip.metrics import (
@@ -48,6 +49,39 @@ SLOT_CLAIM_TTL = 180  # seconds — claim lock covers execution window + small d
 CIRCUIT_TIMEOUT = settings.circuit_breaker_timeout  # configurable via CIRCUIT_BREAKER_TIMEOUT env var
 HALF_OPEN_TTL = 60  # seconds — probe lock in half-open state
 
+ORDER_STATUS_UNKNOWN = "Order status unknown, check the exchange"
+
+# Errors proving the exchange refused the order, so the slot may be tried again.
+# Deliberately narrow: ccxt files some "outcome unknown" replies under other
+# ExchangeError classes (e.g. KuCoin 408000 "Network timeout" is a BadRequest).
+_DEFINITE_REJECTIONS = (
+    ccxt.InsufficientFunds,
+    ccxt.AuthenticationError,
+    ccxt.InvalidOrder,
+    ccxt.RateLimitExceeded,
+    ccxt.InvalidNonce,
+)
+# Exceptions to the above: the order may well exist. Duplicate IDs and Bybit's
+# "Order creation timeout" are plain InvalidOrder in ccxt, so the message is checked too.
+_NOT_REJECTIONS = (ccxt.OrderNotFound, ccxt.OrderNotCached, ccxt.DuplicateOrderId)
+_NOT_REJECTION_TEXTS = ("duplicate", "already exist", "timeout", "timed out")
+
+
+class OrderStatusUnknownError(Exception):
+    """The order was sent but its outcome is unknown. Never retry: it may have been filled."""
+
+
+class SlotAlreadySubmittedError(Exception):
+    """Another attempt already submitted this slot. This one sent nothing."""
+
+
+def _is_definite_rejection(exc: Exception) -> bool:
+    """Return True only if exc proves that the exchange did not accept the order."""
+    if not isinstance(exc, _DEFINITE_REJECTIONS) or isinstance(exc, _NOT_REJECTIONS):
+        return False
+    message = str(exc).lower()
+    return not any(text in message for text in _NOT_REJECTION_TEXTS)
+
 
 def _slot_keys(user_id: str, schedule_name: str, scheduled_at: str, is_sub_daily: bool) -> tuple[str, str]:
     """Return (claim_key, done_key) for the given schedule slot.
@@ -75,6 +109,24 @@ def _slot_done_ttl(schedule) -> int:
     if schedule.unit == "months":
         return schedule.every * 32 * 86400  # 32 days covers 31-day months + clock skew buffer
     return 86400  # days, days_of_week: 24 hours
+
+
+def _submit_key(done_key: str) -> str:
+    """Return the key marking that an order was sent for this slot.
+
+    Set right before sending and removed only on a definite rejection. Present
+    without done_key, it means the outcome is unknown: the slot must not buy again.
+    """
+    return done_key.removesuffix(":done") + ":submitting"
+
+
+def _slot_submit_ttl(schedule) -> int:
+    """Return the TTL (seconds) for the submitting marker: done_key's, but at least a day.
+
+    An hourly done_key lives 1h, which is also when Redis redelivers the unacked
+    task of a dead worker (Celery's default visibility timeout).
+    """
+    return max(_slot_done_ttl(schedule), 86400)
 
 
 def _build_time_index(config) -> dict[tuple[int, int], list[int]]:
@@ -131,21 +183,60 @@ def _validate_schedule_date(schedule: ScheduleConfig) -> bool:
     return True
 
 
-def _execute_order(
-    exchange_conf: ExchangeConfig,
-    schedule: ScheduleConfig,
-    log,
-) -> tuple[dict, bool]:
-    """Execute the order and return (order_result, order_submitted).
-
-    Raises exceptions on failure.
-    """
-    exchange = create_exchange(
+def _open_exchange(exchange_conf: ExchangeConfig) -> ccxt.Exchange:
+    """Return an authenticated exchange client for this config."""
+    return create_exchange(
         exchange_conf.id,
         exchange_conf.api_key,
         exchange_conf.api_secret,
         passphrase=exchange_conf.passphrase,
     )
+
+
+def _find_sent_order(exchange: ccxt.Exchange, schedule: ScheduleConfig, client_order_id: str) -> dict | None:
+    """Look up an order that may have been sent. Returns None if its outcome stays unknown.
+
+    Raises ccxt.InvalidOrder if the order exists but ended without buying anything.
+    """
+    try:
+        order = find_order(exchange, schedule.pair, client_order_id)
+    except Exception:  # includes SoftTimeLimitExceeded: a failed lookup must not trigger a retry
+        logger.exception("order_lookup_error", exchange=exchange.id, client_order_id=client_order_id)
+        return None
+    if order is None:
+        return None
+    logger.info("order_recovered", order_id=order.get("id"), status=order.get("status"))
+    if order.get("status") in ("canceled", "rejected", "expired") and order.get("filled") == 0:
+        raise ccxt.InvalidOrder(f"Order {order.get('id')} was {order['status']} by the exchange without being filled")
+    return order
+
+
+def _recover_order(exchange_conf: ExchangeConfig, schedule: ScheduleConfig, client_order_id: str) -> dict:
+    """Return the order an earlier attempt sent for this slot. Never places one.
+
+    Raises SlotAlreadySubmittedError if the order cannot be found.
+    """
+    try:
+        exchange = _open_exchange(exchange_conf)
+    except Exception as exc:
+        logger.exception("order_recovery_failed", exchange=exchange_conf.id)
+        raise SlotAlreadySubmittedError from exc
+    order = _find_sent_order(exchange, schedule, client_order_id)
+    if order is None:
+        raise SlotAlreadySubmittedError
+    return order
+
+
+def _execute_order(
+    exchange_conf: ExchangeConfig, schedule: ScheduleConfig, r, submit_key: str, client_order_id: str
+) -> dict:
+    """Place the order and return the ccxt order dict.
+
+    Raises OrderStatusUnknownError if the order may exist on the exchange, and
+    SlotAlreadySubmittedError if another attempt already sent it. After any other
+    exception nothing was bought, so the caller may handle it as a normal failure.
+    """
+    exchange = _open_exchange(exchange_conf)
 
     symbol_info = exchange.markets.get(schedule.pair)
     if symbol_info is None:
@@ -155,13 +246,35 @@ def _execute_order(
     if min_cost and schedule.amount < min_cost:
         raise ValueError(f"Amount {schedule.amount} below {exchange.id} minimum {min_cost} for {schedule.pair}")
 
-    order = place_market_buy(
-        exchange,
-        schedule.pair,
-        schedule.amount,
-        max_slippage_percent=settings.max_slippage_percent,
-    )
-    return order, True
+    submitting = False
+
+    def mark_submitting() -> None:
+        nonlocal submitting
+        # NX: if this worker stalled past its claim TTL, another may have sent the order.
+        if not r.set(submit_key, "1", nx=True, ex=_slot_submit_ttl(schedule)):
+            raise SlotAlreadySubmittedError
+        submitting = True
+
+    try:
+        return place_market_buy(
+            exchange,
+            schedule.pair,
+            schedule.amount,
+            max_slippage_percent=settings.max_slippage_percent,
+            before_submit=mark_submitting,
+            client_order_id=client_order_id,
+        )
+    except Exception as exc:  # includes SoftTimeLimitExceeded
+        if not submitting:
+            raise
+        if _is_definite_rejection(exc):
+            r.delete(submit_key)
+            raise
+        logger.warning("order_response_lost", exchange=exchange.id, error=f"{type(exc).__name__}: {exc}")
+        order = _find_sent_order(exchange, schedule, client_order_id)
+        if order is not None:
+            return order
+        raise OrderStatusUnknownError(f"{type(exc).__name__}: {exc}") from exc
 
 
 def _send_to_dlq(task: Task, exchange_name: str, error: str, reason: str) -> None:
@@ -471,6 +584,18 @@ def dispatch_schedules(self: Task) -> dict:
     return {"dispatched": all_dispatched}
 
 
+def _skip_submitted_slot(
+    task: Task, user_id: str, schedule_name: str, exchange_name: str, schedule, r, done_key: str
+) -> dict:
+    """Finish, without buying, a run whose slot was already submitted by another attempt."""
+    if r.exists(done_key):
+        return {"status": "skipped", "reason": "buy already completed for this slot"}
+    error = f"{ORDER_STATUS_UNKNOWN}: an earlier attempt may have sent the order and its result was not saved"
+    _record_execution(user_id, schedule_name, exchange_name, schedule, status="failed", error=error)
+    _send_to_dlq(task, exchange_name, error, "order_status_unknown")
+    return {"status": "failed", "reason": error}
+
+
 @celery_app.task(
     bind=True,
     ignore_result=True,
@@ -492,6 +617,9 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     3. Validate: check balance, check pair, check min order
     4. Place market buy order
     5. Append execution record to history.jsonl
+
+    Missing a buy is better than buying twice: once an order may have been sent,
+    the slot is never retried unless the exchange definitely rejected it.
     """
     log = logger.bind(user_id=user_id, schedule=schedule_name, task_id=self.request.id)
     log.info("execute_buy_started")
@@ -526,8 +654,17 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         log.info("slot_claimed_skip", key=claim_key)
         return {"status": "skipped", "reason": "slot already claimed by another worker"}
 
+    # submit_key: an order may already have been sent for this slot. Checked while holding
+    # the claim. If so, this run only finds out what happened to it.
+    submit_key = _submit_key(done_key)
+    client_order_id = make_client_order_id(done_key)
+    already_submitted = bool(r.exists(submit_key))
+    if already_submitted and r.exists(done_key):  # completed since the first check
+        r.delete(claim_key)
+        return {"status": "skipped", "reason": "buy already completed for this slot"}
+
     # Circuit breaker — fast-fail if this exchange is known to be down or user has issues
-    if _circuit_is_open(user_id, exchange_conf.id):
+    if not already_submitted and _circuit_is_open(user_id, exchange_conf.id):
         r.delete(claim_key)
         log.warning("circuit_open_skip", exchange=exchange_conf.id, user_id=user_id)
         _record_execution(
@@ -541,32 +678,33 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
         BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="skipped").inc()
         return {"status": "skipped", "reason": f"circuit open for {exchange_conf.id}"}
 
-    order_submitted = False
-    exchange_name = exchange_conf.id
-
     try:
         with BUY_DURATION_SECONDS.labels(exchange=exchange_conf.id).time():
-            order, order_submitted = _execute_order(exchange_conf, schedule, log)
+            if already_submitted:
+                order = _recover_order(exchange_conf, schedule, client_order_id)
+            else:
+                order = _execute_order(exchange_conf, schedule, r, submit_key, client_order_id)
 
-        log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
-        _cb_record_success(user_id, exchange_conf.id)
+    except SlotAlreadySubmittedError:
+        log.error("slot_already_submitted", key=submit_key)
+        return _skip_submitted_slot(self, user_id, schedule_name, exchange_conf.id, schedule, r, done_key)
 
-        r.set(done_key, "1", ex=done_ttl)
-        r.delete(claim_key)
+    except OrderStatusUnknownError as exc:
+        # The order may have been filled. Keep submit_key and do not retry.
+        error = f"{ORDER_STATUS_UNKNOWN}: {exc}"
+        log.error("order_status_unknown", error=str(exc), exchange=exchange_conf.id)
+        _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="failed", error=error)
+        _send_to_dlq(self, exchange_conf.id, str(exc), "order_status_unknown")
+        if _is_exchange_level_error(exc.__cause__):
+            _cb_record_failure(user_id, exchange_conf.id, is_exchange_level=True)
+        return {"status": "failed", "reason": error}
 
-        _record_execution(
-            user_id, schedule_name, exchange_conf.id, schedule,
-            status="success", order=order, scheduled_at=scheduled_at,
-        )
-        BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="success").inc()
-
-        return {"status": "success", "order_id": order.get("id")}
+    # In the handlers below nothing was bought: the order was never sent, or definitely refused.
 
     except ccxt.RateLimitExceeded as exc:
         # User-level: this user's API key is hitting rate limit
         _cb_record_failure(user_id, exchange_conf.id, is_exchange_level=False)
-        if not order_submitted:
-            r.delete(claim_key)
+        r.delete(claim_key)
         if self.request.retries < self.max_retries:
             countdown = min(300 * (2**self.request.retries), 600)
             log.warning("rate_limit_retrying", error=str(exc), attempt=self.request.retries, countdown=countdown)
@@ -612,8 +750,7 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     except (ccxt.NetworkError, ccxt.ExchangeNotAvailable) as exc:
         # Exchange-level: exchange is down or network issues
         _cb_record_failure(user_id, exchange_conf.id, is_exchange_level=True)
-        if not order_submitted:
-            r.delete(claim_key)
+        r.delete(claim_key)
         if self.request.retries < self.max_retries:
             log.warning("transient_error_retrying", error=str(exc), attempt=self.request.retries)
             _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="retrying", error=str(exc))
@@ -634,62 +771,64 @@ def execute_buy(self: Task, user_id: str, schedule_name: str, scheduled_at: str)
     except (ccxt.ExchangeError, ccxt.BaseError) as exc:
         log.error("exchange_error", error=str(exc))
         _record_execution(user_id, schedule_name, exchange_conf.id, schedule, status="failed", error=str(exc))
-        if not order_submitted:
-            r.delete(claim_key)
+        r.delete(claim_key)
         return {"status": "failed", "reason": str(exc)}
 
     except SoftTimeLimitExceeded:
-        exchange_name = exchange_conf.id if exchange_conf else "unknown"
-        log.error("task_soft_timeout", limit_seconds=90, exchange=exchange_name)
-        if order_submitted:
-            # Order may have reached the exchange — keep claim to prevent a duplicate
-            # buy if Beat somehow re-fires this slot. Claim TTL (1h) acts as the guard.
-            # Missing this slot is preferable to buying twice.
+        # The exchange or Redis was slow during setup; the buy itself was never attempted.
+        log.error("task_soft_timeout", limit_seconds=90, exchange=exchange_conf.id)
+        r.delete(claim_key)
+        if self.request.retries < self.max_retries:
             _record_execution(
                 user_id,
                 schedule_name,
-                exchange_name,
+                exchange_conf.id,
                 schedule,
-                status="failed",
-                error="Task timed out after 90s (order may have been submitted)",
+                status="retrying",
+                error="Task timed out after 90s (before order submission)",
             )
-            return {"status": "failed", "reason": "task timed out after order submission"}
-        else:
-            # Order was never sent — release claim and retry. The exchange/Redis was
-            # slow during setup; the buy itself was never attempted.
-            r.delete(claim_key)
-            if self.request.retries < self.max_retries:
-                _record_execution(
-                    user_id,
-                    schedule_name,
-                    exchange_name,
-                    schedule,
-                    status="retrying",
-                    error="Task timed out after 90s (before order submission)",
-                )
-                raise self.retry(exc=SoftTimeLimitExceeded(), countdown=60)
-            _record_execution(
-                user_id,
-                schedule_name,
-                exchange_name,
-                schedule,
-                status="failed",
-                error="Task timed out after 90s (max retries reached)",
-            )
-            _send_to_dlq(self, exchange_name, "SoftTimeLimitExceeded", "timeout_max_retries")
-            return {"status": "failed", "reason": "task timed out (max retries reached)"}
+            raise self.retry(exc=SoftTimeLimitExceeded(), countdown=60)
+        _record_execution(
+            user_id,
+            schedule_name,
+            exchange_conf.id,
+            schedule,
+            status="failed",
+            error="Task timed out after 90s (max retries reached)",
+        )
+        _send_to_dlq(self, exchange_conf.id, "SoftTimeLimitExceeded", "timeout_max_retries")
+        return {"status": "failed", "reason": "task timed out (max retries reached)"}
 
     except Exception as exc:
         log.exception("unexpected_error", error=str(exc))
         _record_execution(
             user_id, schedule_name, exchange_conf.id, schedule, status="failed", error=f"Unexpected: {exc}"
         )
-        if not order_submitted:
-            r.delete(claim_key)
+        r.delete(claim_key)
         if self.request.retries < self.max_retries:
             raise self.retry(exc=exc)
         _send_to_dlq(self, exchange_conf.id, str(exc), "unexpected_error_max_retries")
         return {"status": "failed", "reason": str(exc)}
+
+    # The order exists. Redis errors or a late soft timeout must not hide it from history;
+    # if done_key could not be saved, submit_key still blocks a second buy.
+    log.info("order_placed", order_id=order.get("id"), pair=schedule.pair)
+    try:
+        r.set(done_key, "1", ex=done_ttl)
+        r.delete(claim_key)
+        _cb_record_success(user_id, exchange_conf.id)
+    except Exception:
+        log.exception("post_order_bookkeeping_failed", order_id=order.get("id"))
+
+    _record_execution(
+        user_id, schedule_name, exchange_conf.id, schedule,
+        status="success", order=order, scheduled_at=scheduled_at,
+        # A recovered order was filled when it was sent, not now.
+        executed_at=order.get("datetime") if already_submitted else None,
+    )
+    BUY_TOTAL.labels(exchange=exchange_conf.id, frequency_type=_frequency_type(schedule), status="success").inc()
+
+    return {"status": "success", "order_id": order.get("id")}
 
 
 # A drip is considered "on time" when it fires within this window of its

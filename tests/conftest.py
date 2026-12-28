@@ -1,5 +1,17 @@
-import pytest
 from unittest.mock import MagicMock
+
+import ccxt
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def no_exchange_requests(monkeypatch):
+    """No test may reach a real exchange, let alone place an order."""
+
+    def blocked(self, url, *args, **kwargs):
+        pytest.fail(f"Test tried to reach a real exchange: {url}")
+
+    monkeypatch.setattr(ccxt.Exchange, "fetch", blocked)
 
 
 @pytest.fixture

@@ -7,7 +7,7 @@ def test_place_market_buy_cost_based(mock_exchange):
     result = place_market_buy(mock_exchange, "BTC/USDT", 50.0)
 
     assert result["id"] == "test-order-123"
-    mock_exchange.create_market_buy_order_with_cost.assert_called_once_with("BTC/USDT", 50.0)
+    mock_exchange.create_market_buy_order_with_cost.assert_called_once_with("BTC/USDT", 50.0, {})
 
 
 def test_place_market_buy_manual_fallback(mock_exchange):

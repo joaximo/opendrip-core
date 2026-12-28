@@ -1,97 +1,60 @@
 import json
-import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
+import pytest
+
 import opendrip.health
+import opendrip.metrics  # noqa: F401  registers the metrics served by /metrics
+from opendrip.config.settings import settings
 from opendrip.health import start_health_server
-from opendrip.redis import RedisClient
 
 
-def _clear_redis_client():
-    # Reset the RedisClient singleton
-    from opendrip.redis import RedisClient
-
-    RedisClient._instance = None
-
-
-def test_healthz_returns_200_when_redis_healthy():
-    _clear_redis_client()
-    mock_redis = MagicMock()
-    mock_redis.ping.return_value = True
-
-    with patch("opendrip.redis.redis.Redis.from_url", return_value=mock_redis):
-        # Need to also patch the client that gets stored in RedisClient
-        with patch.object(RedisClient, "client", mock_redis):
-            RedisClient._instance = None  # Reset again after patch
-            from opendrip import redis as redis_module
-
-            redis_module._redis_client = None
-
-            server = start_health_server(port=0)
-            port = server.server_address[1]
-            try:
-                resp = urlopen(f"http://localhost:{port}/healthz")
-                assert resp.status == 200
-                body = json.loads(resp.read())
-                assert body["status"] == "healthy"
-                assert body["checks"]["redis"] == "ok"
-            finally:
-                server.shutdown()
+@pytest.fixture
+def redis_mock(monkeypatch):
+    """The Redis client used by /healthz, with an empty result cache."""
+    client = MagicMock()
+    monkeypatch.setattr(opendrip.health, "get_redis", lambda: client)
+    monkeypatch.setattr(opendrip.health, "_health_cache", {"result": None, "timestamp": 0.0})
+    monkeypatch.setattr(settings, "redis_broker_url", settings.redis_url)
+    return client
 
 
-@pytest.mark.skip(reason="Needs refactoring for new Redis client")
-def test_healthz_returns_503_when_redis_down():
-    _clear_redis_client()
-    mock_redis = MagicMock()
-    mock_redis.ping.side_effect = ConnectionError("Connection refused")
-
-    with patch("opendrip.redis.redis.Redis.from_url", return_value=mock_redis):
-        with patch.object(RedisClient, "client", mock_redis):
-            RedisClient._instance = None
-            from opendrip import redis as redis_module
-
-            redis_module._redis_client = None
-
-            server = start_health_server(port=0)
-            port = server.server_address[1]
-            try:
-                from urllib.error import HTTPError
-
-                try:
-                    urlopen(f"http://localhost:{port}/healthz")
-                    assert False, "Expected HTTPError"
-                except HTTPError as e:
-                    assert e.code == 503
-                    body = json.loads(e.read())
-                    assert body["status"] == "unhealthy"
-                    assert "Connection refused" in body["checks"]["redis"]
-            finally:
-                server.shutdown()
-
-
-def test_metrics_returns_200():
+@pytest.fixture
+def server_url():
     server = start_health_server(port=0)
-    port = server.server_address[1]
-    try:
-        resp = urlopen(f"http://localhost:{port}/metrics")
+    yield f"http://localhost:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_healthz_returns_200_when_redis_healthy(redis_mock, server_url):
+    with urlopen(f"{server_url}/healthz", timeout=5) as resp:
         assert resp.status == 200
-        body = resp.read().decode()
-        assert "opendrip_buy_total" in body or "process_" in body
-    finally:
-        server.shutdown()
+        body = json.loads(resp.read())
+    assert body == {"status": "healthy", "checks": {"redis": "ok"}}
 
 
-def test_non_healthz_path_returns_404():
-    server = start_health_server(port=0)
-    port = server.server_address[1]
-    try:
-        from urllib.error import HTTPError
+def test_healthz_returns_503_when_redis_down(redis_mock, server_url):
+    redis_mock.ping.side_effect = ConnectionError("redis://:s3cret@redis:6379 refused")
 
-        try:
-            urlopen(f"http://localhost:{port}/other")
-            assert False, "Expected HTTPError"
-        except HTTPError as e:
-            assert e.code == 404
-    finally:
-        server.shutdown()
+    with pytest.raises(HTTPError) as exc_info:
+        urlopen(f"{server_url}/healthz", timeout=5)
+
+    assert exc_info.value.code == 503
+    body = exc_info.value.read().decode()
+    assert json.loads(body) == {"status": "unhealthy", "checks": {"redis": "error"}}
+    assert "s3cret" not in body  # Redis errors can contain the password
+
+
+def test_metrics_returns_200(server_url):
+    with urlopen(f"{server_url}/metrics", timeout=5) as resp:
+        assert resp.status == 200
+        assert "opendrip_buy_total" in resp.read().decode()
+
+
+def test_non_healthz_path_returns_404(server_url):
+    with pytest.raises(HTTPError) as exc_info:
+        urlopen(f"{server_url}/other", timeout=5)
+    assert exc_info.value.code == 404

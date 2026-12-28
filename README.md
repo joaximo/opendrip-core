@@ -108,7 +108,8 @@ Buys are routed to one queue per exchange (`buys.<exchange>`), so you can run de
 
 ### Error handling
 
-- **Network errors and exchange downtime**: retried up to 3 times, 60 seconds apart
+- **Network errors and exchange downtime**: retried up to 3 times, 60 seconds apart, if they happen before the order is sent
+- **Lost responses**: if the connection fails while an order is being sent, the order is looked up on the exchange instead of being sent again
 - **Rate limits**: retried up to 3 times, after 5, 10 and 10 minutes
 - **Insufficient funds**: skipped until the next scheduled buy
 - **Invalid API keys and rejected orders**: logged as failed, no retry
@@ -116,12 +117,12 @@ Buys are routed to one queue per exchange (`buys.<exchange>`), so you can run de
 
 ### Limitations
 
-- **A retry can buy twice in rare cases.** A completed buy is never repeated for the same slot. But if the connection drops or times out after the exchange receives an order and before it confirms it, the retry may place a second one.
+- **A buy can be missed in rare cases.** If the connection fails while an order is being sent, OpenDrip looks the order up on Binance, Bybit, Coinbase, Kraken, KuCoin and OKX. If it can't find it, or on any other exchange, it doesn't send it again, because missing a buy is better than buying twice. The history then shows "Order status unknown, check the exchange".
 - **Adding a new exchange requires a worker restart**, because workers read their queue list from `config.json` at startup.
 
 ## Development
 
-Requires Python 3.14+. The integration tests also need Docker.
+Requires Python 3.14+. The integration tests also need Docker, and are skipped without it. No test connects to an exchange.
 
 ```bash
 python3.14 -m venv .venv && source .venv/bin/activate

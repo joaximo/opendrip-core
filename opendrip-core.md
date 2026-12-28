@@ -150,6 +150,7 @@ src/opendrip/
     __init__.py            Empty
     exchange.py            CCXT exchange creation, caching, balance fetching
     order.py               Market buy order placement (two strategies) + slippage detection
+    client_order_id.py     Client order IDs and order lookup after a lost response
   history/
     __init__.py            Empty
     writer.py              Append-only JSONL history writer + reader
@@ -162,6 +163,7 @@ tests/
   test_crypto/
     test_exchange.py       Exchange creation, caching, passphrase, balance
     test_order.py          Market buy (cost-based, fallback, validation, slippage)
+    test_client_order_id.py  Client order IDs against the real ccxt classes, without network
   test_history/
     test_writer.py         JSONL write, read, ordering, directory creation
   test_scheduling/
@@ -171,6 +173,7 @@ tests/
     conftest.py            Session-scoped Redis container via testcontainers
     test_idempotency_redis.py  SET NX, TTL expiry, key isolation with real Redis
     test_health_integration.py Health endpoint with real/unreachable Redis
+    test_no_double_buy.py  A lost response never causes a second order
 ```
 
 ---
@@ -446,35 +449,31 @@ The `_get_config()` function caches the parsed config in a module-level global `
 - Beat fires overlapping dispatches.
 - A task is retried and the original also completes.
 
-**How it works:**
+**Rule:** missing a buy is better than buying twice.
 
-1. A key is generated: `idem:{user_id}:{schedule_name}:{time_slot}:{buy_time}`
-   - For `unit=hours` (sub-daily): time_slot = `2026-03-26T14` (hour granularity)
-   - For all other modes: time_slot = `2026-03-26` (day granularity)
+**How it works:** each slot has three Redis keys, `slot:{user_id}:{schedule_name}:{time_slot}:{claim|submitting|done}`. The time slot is the hour (`2026-03-26T14`) for `unit=hours` and the day (`2026-03-26`) for all other modes.
 
-2. `r.set(key, task_id, nx=True, ex=TTL)` — atomically sets the key only if it doesn't exist.
-   - TTL for `unit=hours`: `every * 3600` seconds (capped at 86400).
-   - TTL for all other modes: 86400 seconds (24 hours).
-   - If `SET NX` succeeds (returns `True`): this is the first execution for this slot. Proceed.
-   - If `SET NX` fails (returns `False`): check if the stored task ID matches the current one.
-     - **Same ID:** This is a retry of the same task. Proceed (allow retries through).
-     - **Different ID:** Another task already claimed this slot. Skip.
+| Key | Set | Removed | Meaning |
+|---|---|---|---|
+| `claim` | At the start (`SET NX`) | At the end of an attempt, or after 180 seconds | One worker at a time |
+| `submitting` | Right before the request that creates the order (`SET NX`) | Only if the exchange definitely refused the order. Expires with `done`, but never before 24 hours | An order may exist |
+| `done` | After a confirmed order | Expires around the next slot | The buy is complete |
 
-3. On **permanent failure** (auth error, insufficient funds, max retries exceeded), the idempotency key is deleted. This allows a future dispatch to retry the buy.
+A run that finds `done` skips the slot. A run that finds `submitting` without `done` never places an order: it only looks up the one that was sent.
 
-4. On **success**, the key is NOT deleted. It remains until TTL expires. This permanently prevents duplicate buys within the same time slot.
+**Lost responses:** a timeout does not tell whether the order was accepted. Every order therefore carries a client order ID derived from the slot (`crypto/client_order_id.py`), and the task uses it to look the order up. If it is found, the buy is recorded as a success. If not, it is recorded as failed with "Order status unknown, check the exchange", and is not retried. Lookups work on Binance, Bybit, Coinbase, Kraken, KuCoin and OKX.
 
-5. On **transient failure** (rate limit, network error) where the task will retry, the key is NOT deleted. The retry will pass through because it carries the same task ID.
+The client order ID alone would not prevent a second buy: most exchanges only require it to be unique among open orders, and market orders fill at once.
 
 ### 7.4 Start Date Gating
 
-If `schedule.start_date` is set, the task compares today's UTC date against it. If today is before the start date, the task returns `{"status": "skipped"}` without recording to history or consuming an idempotency slot. This check happens **before** the idempotency check, so it doesn't leave behind a stale idempotency key.
+If `schedule.start_date` is set, the task compares today's UTC date against it. If today is before the start date, the task returns `{"status": "skipped"}` without recording to history or touching the slot keys (see 7.3).
 
 ### 7.5 Pre-Order Validation
 
 Before placing an order, the task performs two checks:
 
-1. **Trading pair exists:** Checks `exchange.markets.get(schedule.pair)`. Markets data is cached and refreshed every 24 hours (see 8.1). If the pair doesn't exist, the buy fails and the idempotency key is deleted.
+1. **Trading pair exists:** Checks `exchange.markets.get(schedule.pair)`. Markets data is cached and refreshed every 24 hours (see 8.1). If the pair doesn't exist, the buy fails.
 
 2. **Minimum order size:** Gets `limits.cost.min` from the market info. If the configured `amount` is below the exchange's minimum, the buy fails. This prevents wasted API calls that would be rejected by the exchange anyway.
 
@@ -482,29 +481,26 @@ Before placing an order, the task performs two checks:
 
 ### 7.6 Order Placement
 
-Calls `place_market_buy(exchange, pair, amount, max_slippage_percent)` from the crypto layer (see 8.3). The `max_slippage_percent` is read from `Settings()`. On success, the order dict from CCXT is captured and recorded, including any `slippage_pct` field added by the slippage detection system.
+Calls `place_market_buy()` from the crypto layer (see 8.3), which sets the `submitting` key right before sending the order (see 7.3). The `max_slippage_percent` is read from `Settings()`. On success, the order dict from CCXT is captured and recorded, including any `slippage_pct` field added by the slippage detection system.
 
 ### 7.7 Error Handling & Retry Strategy
 
 The task has a tiered error handling system:
 
-| Exception Type | Behavior | Retries? | Idempotency Key |
-|---|---|---|---|
-| `ccxt.RateLimitExceeded` | Transient — retry with backoff | Yes (up to 3) | Kept (retry passes through via task ID match) |
-| `ccxt.NetworkError` | Transient — retry with backoff | Yes (up to 3) | Kept |
-| `ccxt.ExchangeNotAvailable` | Transient — retry with backoff | Yes (up to 3) | Kept |
-| `ccxt.InsufficientFunds` | Permanent — log and fail | No | Deleted |
-| `ccxt.AuthenticationError` | Permanent — log and fail | No | Deleted |
-| `ccxt.ExchangeError` | Permanent — log and fail | No | Deleted |
-| `ccxt.BaseError` | Permanent — log and fail | No | Deleted |
-| Any other `Exception` | Unexpected — attempt retry, then fail | Yes (up to 3) | Deleted |
+| Exception | While preparing the order | While sending it |
+|---|---|---|
+| `RateLimitExceeded` | Retried | Retried (definite refusal) |
+| `InvalidNonce` | Retried | Retried (definite refusal) |
+| Other `NetworkError`, including `RequestTimeout` and `ExchangeNotAvailable` | Retried | Looked up, never retried |
+| `SoftTimeLimitExceeded` | Retried | Looked up, never retried |
+| `InsufficientFunds` | Skipped, no retry | Skipped, no retry |
+| `AuthenticationError`, `InvalidOrder` | Failed, no retry | Failed, no retry |
+| Other `ExchangeError` or `BaseError` | Failed, no retry | Looked up, never retried |
+| Any other `Exception` | Retried | Looked up, never retried |
 
-When max retries are exceeded for transient errors, the task returns `{"status": "failed"}`, records to history, and deletes the idempotency key.
+Only the errors listed as refusals prove that no order exists. ccxt reports some unknown outcomes with classes that look like refusals, so messages mentioning a timeout or a duplicate order are looked up too.
 
-**Retry timing:**
-- First retry: ~60 seconds (with jitter)
-- Second retry: ~120 seconds (with jitter)
-- Third retry: ~240 seconds (with jitter, capped at 600 seconds)
+**Retry timing:** up to 3 retries. Rate limits wait 5, 10 and 10 minutes, everything else 60 seconds.
 
 ### 7.8 Execution Recording
 

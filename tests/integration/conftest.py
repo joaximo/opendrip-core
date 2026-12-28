@@ -1,3 +1,4 @@
+import docker
 import pytest
 import redis
 from testcontainers.redis import RedisContainer
@@ -6,6 +7,10 @@ from testcontainers.redis import RedisContainer
 @pytest.fixture(scope="session")
 def redis_container():
     """Start a Redis container once for the entire test session."""
+    try:
+        docker.from_env().ping()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"Docker is not available: {exc}")
     with RedisContainer("redis:7-alpine") as container:
         yield container
 
